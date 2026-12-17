@@ -1,0 +1,515 @@
+import type {
+  MouseButton,
+  OverlayPointerStep,
+  PointerMotionProfile,
+  RefEntry,
+  TypingMode,
+} from '../shared/protocol.js';
+import { resolveElementObjectId } from './actionability.js';
+import type { CdpTransport } from './cdp.js';
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export function generatePointerPath(
+  from: Point,
+  to: Point,
+  profile: PointerMotionProfile = 'natural',
+): Point[] {
+  if (profile === 'instant') {
+    return [{ x: Math.round(to.x), y: Math.round(to.y) }];
+  }
+
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  if (dist < 4) {
+    return [{ x: Math.round(to.x), y: Math.round(to.y) }];
+  }
+
+  const steps =
+    profile === 'subtle'
+      ? Math.min(8, Math.max(3, Math.round(dist / 90)))
+      : Math.min(18, Math.max(6, Math.round(dist / 45)));
+
+  // Slight curve perpendicular to the segment
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const curve = profile === 'subtle' ? 0.04 : 0.1;
+  const cx = (from.x + to.x) / 2 - dy * curve;
+  const cy = (from.y + to.y) / 2 + dx * curve;
+
+  const pts: Point[] = [];
+  for (let i = 1; i <= steps; i++) {
+    const rawT = i / steps;
+    // Ease in-out cubic
+    const t =
+      rawT < 0.5
+        ? 4 * rawT * rawT * rawT
+        : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+    const inv = 1 - t;
+    const x = inv * inv * from.x + 2 * inv * t * cx + t * t * to.x;
+    const y = inv * inv * from.y + 2 * inv * t * cy + t * t * to.y;
+    pts.push({ x: Math.round(x), y: Math.round(y) });
+  }
+  pts[pts.length - 1] = { x: Math.round(to.x), y: Math.round(to.y) };
+  return pts;
+}
+
+export async function clickAtPoint(
+  transport: CdpTransport,
+  tabId: number,
+  target: Point,
+  fromPoint: Point,
+  options: {
+    button?: MouseButton;
+    clickCount?: number;
+    motionProfile?: PointerMotionProfile;
+    sessionId?: string;
+  } = {},
+): Promise<Point> {
+  const button = options.button ?? 'left';
+  const clickCount = options.clickCount ?? 1;
+  const profile = options.motionProfile ?? 'natural';
+  const path = generatePointerPath(fromPoint, target, profile);
+
+  const overlaySteps: OverlayPointerStep[] = path.map((pt) => ({
+    kind: 'move',
+    x: pt.x,
+    y: pt.y,
+  }));
+  overlaySteps.push({ kind: 'down', x: target.x, y: target.y });
+  overlaySteps.push({ kind: 'up', x: target.x, y: target.y });
+
+  // Notify overlay cursor best-effort
+  void transport
+    .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
+    .catch(() => {});
+
+  for (const pt of path) {
+    await transport.send(
+      tabId,
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mouseMoved',
+        x: pt.x,
+        y: pt.y,
+        button: 'none',
+      },
+      options.sessionId,
+    );
+    if (profile !== 'instant') {
+      await sleep(profile === 'subtle' ? 6 : 12);
+    }
+  }
+
+  for (let i = 1; i <= clickCount; i++) {
+    await transport.send(
+      tabId,
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mousePressed',
+        x: target.x,
+        y: target.y,
+        button,
+        clickCount: i,
+      },
+      options.sessionId,
+    );
+    await sleep(profile === 'instant' ? 10 : 35);
+    await transport.send(
+      tabId,
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mouseReleased',
+        x: target.x,
+        y: target.y,
+        button,
+        clickCount: i,
+      },
+      options.sessionId,
+    );
+    if (i < clickCount) await sleep(40);
+  }
+
+  return { x: target.x, y: target.y };
+}
+
+const NAMED_KEY_MAP: Record<
+  string,
+  { key: string; code: string; keyCode: number; text?: string }
+> = {
+  enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
+  numpadenter: { key: 'Enter', code: 'NumpadEnter', keyCode: 13, text: '\r' },
+  tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+  escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+  delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+  arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+  arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+  home: { key: 'Home', code: 'Home', keyCode: 36 },
+  end: { key: 'End', code: 'End', keyCode: 35 },
+  pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
+  pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+  space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
+  insert: { key: 'Insert', code: 'Insert', keyCode: 45 },
+};
+
+export function parseKeyChord(chord: string): {
+  modifiers: number;
+  key: string;
+  code: string;
+  keyCode: number;
+  text?: string;
+} {
+  const parts = chord.split('+').map((p) => p.trim()).filter(Boolean);
+  let modifiers = 0;
+  let mainKey = parts[parts.length - 1] ?? chord;
+
+  for (let i = 0; i < parts.length - 1; i++) {
+    const mod = parts[i].toLowerCase();
+    if (mod === 'alt' || mod === 'option') modifiers |= 1;
+    else if (mod === 'ctrl' || mod === 'control') modifiers |= 2;
+    else if (mod === 'meta' || mod === 'cmd' || mod === 'command') modifiers |= 4;
+    else if (mod === 'shift') modifiers |= 8;
+  }
+
+  const lower = mainKey.toLowerCase();
+  const named = NAMED_KEY_MAP[lower];
+  if (named) {
+    return { modifiers, ...named };
+  }
+
+  if (mainKey.length === 1) {
+    const upper = mainKey.toUpperCase();
+    const charCode = upper.charCodeAt(0);
+    const code =
+      charCode >= 65 && charCode <= 90
+        ? `Key${upper}`
+        : charCode >= 48 && charCode <= 57
+          ? `Digit${upper}`
+          : '';
+    return {
+      modifiers,
+      key: mainKey,
+      code,
+      keyCode: charCode,
+      text: modifiers === 0 || modifiers === 8 ? mainKey : undefined,
+    };
+  }
+
+  return { modifiers, key: mainKey, code: mainKey, keyCode: 0 };
+}
+
+export async function pressKeyChord(
+  transport: CdpTransport,
+  tabId: number,
+  chord: string,
+): Promise<void> {
+  const parsed = parseKeyChord(chord);
+  await transport.send(tabId, 'Input.dispatchKeyEvent', {
+    type: parsed.text ? 'keyDown' : 'rawKeyDown',
+    key: parsed.key,
+    code: parsed.code,
+    modifiers: parsed.modifiers,
+    windowsVirtualKeyCode: parsed.keyCode,
+    nativeVirtualKeyCode: parsed.keyCode,
+    ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
+  });
+  await transport.send(tabId, 'Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: parsed.key,
+    code: parsed.code,
+    modifiers: parsed.modifiers,
+    windowsVirtualKeyCode: parsed.keyCode,
+    nativeVirtualKeyCode: parsed.keyCode,
+  });
+}
+
+export async function fillElement(
+  transport: CdpTransport,
+  tabId: number,
+  entry: RefEntry,
+  value: string,
+  options: {
+    clear?: boolean;
+    submit?: boolean;
+    typingMode?: TypingMode;
+  } = {},
+): Promise<{ observedValue?: string; changed: boolean; beforeValue?: string }> {
+  const clear = options.clear ?? true;
+  const typingMode = options.typingMode ?? 'fast';
+
+  const objectId = await resolveElementObjectId(transport, tabId, entry);
+  let beforeValue: string | undefined;
+  let isContentEditable = false;
+  let resolvedViaWrapper = false;
+
+  const TEXT_FIELD_PROBE_FN = `function() {
+    const textField = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'textarea' || el.isContentEditable) return true;
+      if (tag !== 'input') return false;
+      const type = String(el.type || 'text').toLowerCase();
+      return !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(type);
+    };
+    let el = this && this.nodeType === 1 ? this : (this && this.parentElement);
+    if (!el) return { valid: false, contentEditable: false, resolvedViaWrapper: false };
+    if (textField(el)) {
+      if (el.isContentEditable && el.tagName.toLowerCase() !== 'input' && el.tagName.toLowerCase() !== 'textarea') {
+        while (el.parentElement && el.parentElement.isContentEditable) {
+          el = el.parentElement;
+        }
+      }
+    } else {
+      const label = el.closest ? el.closest('label') : null;
+      if (label && textField(label.control)) {
+        el = label.control;
+      } else if (el.querySelectorAll) {
+        for (let node = el, depth = 0; node && depth < 4; node = node.parentElement, depth += 1) {
+          const fields = Array.from(node.querySelectorAll('input, textarea, [contenteditable]')).filter(textField);
+          if (fields.length === 1) { el = fields[0]; break; }
+          if (fields.length > 1) break;
+        }
+      }
+    }
+    const resolvedViaWrapper = el !== this;
+    if (resolvedViaWrapper && typeof el.focus === 'function') {
+      el.focus({ preventScroll: true });
+    }
+    const contentEditable = Boolean(el.isContentEditable);
+    const val = typeof el.value === 'string' ? el.value : (el.textContent || '');
+    return { valid: true, value: val, contentEditable, resolvedViaWrapper };
+  }`;
+
+  if (objectId) {
+    const info = await transport
+      .send<{
+        result?: {
+          value?: {
+            valid?: boolean;
+            value?: string;
+            contentEditable: boolean;
+            resolvedViaWrapper?: boolean;
+          };
+        };
+      }>(
+        tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          functionDeclaration: TEXT_FIELD_PROBE_FN,
+          returnByValue: true,
+        },
+        entry.sessionId,
+      )
+      .catch(() => undefined);
+    beforeValue = info?.result?.value?.value;
+    isContentEditable = info?.result?.value?.contentEditable ?? false;
+    resolvedViaWrapper = info?.result?.value?.resolvedViaWrapper ?? false;
+  }
+
+  if (!resolvedViaWrapper) {
+    await transport.send(
+      tabId,
+      'DOM.focus',
+      { backendNodeId: entry.backendNodeId },
+      entry.sessionId,
+    );
+  }
+
+  if (clear) {
+    if (objectId && !isContentEditable) {
+      await transport
+        .send(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            functionDeclaration: `function() {
+              const tag = String(this.tagName || '').toLowerCase();
+              if ((tag === 'input' || tag === 'textarea') && typeof this.select === 'function') {
+                this.select();
+              }
+            }`,
+            returnByValue: true,
+          },
+          entry.sessionId,
+        )
+        .catch(() => {});
+    } else if (objectId && isContentEditable) {
+      await transport
+        .send(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            functionDeclaration: `function() {
+              let el = this;
+              while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+              const doc = el.ownerDocument;
+              const sel = doc && doc.getSelection ? doc.getSelection() : null;
+              if (doc && sel) {
+                const range = doc.createRange();
+                range.selectNodeContents(el);
+                sel.removeAllRanges();
+                sel.addRange(range);
+              }
+            }`,
+            returnByValue: true,
+          },
+          entry.sessionId,
+        )
+        .catch(() => {});
+    }
+    const selectAll = process.platform === 'darwin' ? 'Meta+a' : 'Control+a';
+    await pressKeyChord(transport, tabId, selectAll);
+    await pressKeyChord(transport, tabId, 'Backspace');
+  }
+
+  if (typingMode === 'instant' || value.length > 120) {
+    await transport.send(tabId, 'Input.insertText', { text: value }, entry.sessionId);
+  } else {
+    const delay = typingMode === 'human' ? 28 : 4;
+    for (const ch of value) {
+      if (ch === '\n') {
+        await pressKeyChord(transport, tabId, 'Enter');
+      } else {
+        await transport.send(
+          tabId,
+          'Input.dispatchKeyEvent',
+          {
+            type: 'keyDown',
+            text: ch,
+            unmodifiedText: ch,
+            key: ch,
+          },
+          entry.sessionId,
+        );
+        await transport.send(
+          tabId,
+          'Input.dispatchKeyEvent',
+          {
+            type: 'keyUp',
+            key: ch,
+          },
+          entry.sessionId,
+        );
+      }
+      if (delay > 0) await sleep(delay);
+    }
+  }
+
+  let observedValue: string | undefined;
+  if (objectId) {
+    const after = await transport
+      .send<{ result?: { value?: string } }>(
+        tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          functionDeclaration: `function() {
+            if (typeof this.value === 'string') return this.value;
+            if (this.isContentEditable) {
+              let el = this;
+              while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+              return el.textContent || '';
+            }
+            const inner = this.querySelector && this.querySelector('input, textarea');
+            if (inner && typeof inner.value === 'string') return inner.value;
+            return this.textContent || '';
+          }`,
+          returnByValue: true,
+        },
+        entry.sessionId,
+      )
+      .catch(() => undefined);
+    observedValue = after?.result?.value;
+  }
+
+  if (options.submit) {
+    await pressKeyChord(transport, tabId, 'Enter');
+  }
+
+  return {
+    beforeValue,
+    observedValue,
+    changed: observedValue !== beforeValue,
+  };
+}
+
+export async function scrollView(
+  transport: CdpTransport,
+  tabId: number,
+  options: {
+    direction?: 'up' | 'down' | 'left' | 'right';
+    pixels?: number;
+    x?: number;
+    y?: number;
+  },
+): Promise<void> {
+  const dir = options.direction ?? 'down';
+  const px = options.pixels ?? 480;
+  let deltaX = 0;
+  let deltaY = 0;
+  if (dir === 'down') deltaY = px;
+  else if (dir === 'up') deltaY = -px;
+  else if (dir === 'right') deltaX = px;
+  else if (dir === 'left') deltaX = -px;
+
+  const ptX = options.x ?? 400;
+  const ptY = options.y ?? 300;
+  await transport.send(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseWheel',
+    x: ptX,
+    y: ptY,
+    deltaX,
+    deltaY,
+  });
+
+  // Settle inner or document scroll container until unchanged for 250ms (max 1500ms)
+  await transport
+    .send(tabId, 'Runtime.evaluate', {
+      expression: `(async (x, y) => {
+        const root = document.scrollingElement || document.documentElement;
+        const scrolls = (element) => {
+          if (!element || element === root || element.tagName === 'BODY') return false;
+          const style = getComputedStyle(element);
+          const overflows = (v) => /(auto|scroll|overlay)/.test(v);
+          return (overflows(style.overflowY) && element.scrollHeight > element.clientHeight) ||
+            (overflows(style.overflowX) && element.scrollWidth > element.clientWidth);
+        };
+        let element = document.elementFromPoint(x, y);
+        while (element && !scrolls(element)) element = element.parentElement;
+        const scroller = element || root;
+        if (!scroller) return null;
+        const read = () => ({ left: scroller.scrollLeft, top: scroller.scrollTop });
+        const until = performance.now() + 1500;
+        let last = read();
+        let still = performance.now();
+        while (performance.now() < until) {
+          await new Promise((r) => setTimeout(r, 50));
+          const next = read();
+          if (next.left !== last.left || next.top !== last.top) {
+            last = next;
+            still = performance.now();
+          } else if (performance.now() - still >= 250) {
+            return next;
+          }
+        }
+        return last;
+      })(${Math.round(ptX)}, ${Math.round(ptY)})`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    .catch(() => {});
+}

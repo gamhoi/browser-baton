@@ -1,0 +1,875 @@
+import type {
+  ExtensionToServerMessage,
+  HostMethod,
+  OopifSessionInfo,
+  OverlayPointerStep,
+  ServerToExtensionMessage,
+  TabInfo,
+} from '../shared/protocol.js';
+
+const DEFAULT_WS_URL = 'ws://127.0.0.1:9333';
+const DEFAULT_BRIDGE_PORTS = [9333, 9334, 9335] as const;
+const WS_URL_STORAGE_KEY = 'batonBridgeWsUrl';
+const GROUP_TITLE = 'Browser Baton';
+const OVERLAY_WORLD_NAME = 'baton-overlay';
+
+let ws: WebSocket | null = null;
+let connectInFlight: Promise<void> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let pingTimer: ReturnType<typeof setInterval> | null = null;
+let reconnectDelayMs = 2000;
+let agentGroupId: number | null = null;
+
+function updateBadge(connected: boolean): void {
+  void chrome.action
+    .setBadgeText({ text: connected ? 'ON' : 'OFF' })
+    .catch(() => {});
+  void chrome.action
+    .setBadgeBackgroundColor({ color: connected ? '#16a34a' : '#64748b' })
+    .catch(() => {});
+}
+
+const attachedTabs = new Set<number>();
+const tabControlMode = new Map<number, 'agent' | 'user'>();
+const overlayScriptIds = new Map<number, string>();
+const overlayContextIds = new Map<number, number>();
+const inputBracketDepth = new Map<number, number>();
+const inputPassingCount = new Map<number, number>();
+const oopifSessionsByTab = new Map<number, Map<string, OopifSessionInfo>>();
+
+const PASS_THROUGH_INPUT_METHODS = new Set([
+  'Input.dispatchMouseEvent',
+  'Input.dispatchKeyEvent',
+  'Input.insertText',
+  'Input.dispatchTouchEvent',
+]);
+
+let overlaySourceCache: string | null = null;
+
+async function getOverlaySource(): Promise<string> {
+  if (overlaySourceCache) return overlaySourceCache;
+  const resp = await fetch(chrome.runtime.getURL('overlay.js'));
+  if (!resp.ok) throw new Error(`Failed to load overlay.js (${resp.status})`);
+  overlaySourceCache = await resp.text();
+  return overlaySourceCache;
+}
+
+async function getBridgeUrl(): Promise<string> {
+  const res = await chrome.storage.local.get(WS_URL_STORAGE_KEY);
+  const val = res[WS_URL_STORAGE_KEY];
+  return typeof val === 'string' && val.startsWith('ws') ? val : DEFAULT_WS_URL;
+}
+
+function sendToServer(msg: ExtensionToServerMessage): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+async function listTabsInfo(): Promise<TabInfo[]> {
+  const tabs = await chrome.tabs.query({});
+  return tabs
+    .filter((t): t is chrome.tabs.Tab & { id: number; windowId: number } => t.id != null)
+    .map((t) => ({
+      tabId: t.id,
+      windowId: t.windowId,
+      url: t.url ?? '',
+      title: t.title ?? '',
+      active: Boolean(t.active),
+      attached: attachedTabs.has(t.id),
+      groupId: t.groupId && t.groupId >= 0 ? t.groupId : undefined,
+    }));
+}
+
+async function ensureAgentTabGroup(tabId: number): Promise<void> {
+  try {
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+  } catch {
+    // ignore
+  }
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (agentGroupId !== null) {
+      try {
+        await chrome.tabGroups.get(agentGroupId);
+        await chrome.tabs.group({ tabIds: [tabId], groupId: agentGroupId });
+        return;
+      } catch {
+        agentGroupId = null;
+      }
+    }
+    const gid = await chrome.tabs.group({
+      tabIds: [tabId],
+      createProperties: { windowId: tab.windowId },
+    });
+    agentGroupId = gid;
+    await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color: 'blue' });
+  } catch {
+    // Tab grouping might not be available in all window types
+  }
+}
+
+async function injectOverlay(tabId: number): Promise<void> {
+  if (!attachedTabs.has(tabId)) return;
+  try {
+    const source = await getOverlaySource();
+    if (!overlayScriptIds.has(tabId)) {
+      const added = (await chrome.debugger.sendCommand(
+        { tabId },
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source, worldName: OVERLAY_WORLD_NAME },
+      )) as { identifier?: string };
+      if (added?.identifier) {
+        overlayScriptIds.set(tabId, added.identifier);
+      }
+    }
+
+    const tree = (await chrome.debugger.sendCommand(
+      { tabId },
+      'Page.getFrameTree',
+    )) as { frameTree?: { frame?: { id?: string } } };
+    const mainFrameId = tree?.frameTree?.frame?.id;
+    if (!mainFrameId) return;
+
+    const world = (await chrome.debugger.sendCommand(
+      { tabId },
+      'Page.createIsolatedWorld',
+      { frameId: mainFrameId, worldName: OVERLAY_WORLD_NAME },
+    )) as { executionContextId?: number };
+
+    if (world?.executionContextId !== undefined) {
+      overlayContextIds.set(tabId, world.executionContextId);
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.addBinding', {
+        name: '__batonOverlayEvent',
+        executionContextId: world.executionContextId,
+      });
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        contextId: world.executionContextId,
+        expression: source,
+      });
+    }
+  } catch {
+    // Best-effort overlay injection
+  }
+}
+
+async function evalOverlay(tabId: number, expression: string): Promise<void> {
+  if (!attachedTabs.has(tabId)) return;
+  let ctxId = overlayContextIds.get(tabId);
+  if (ctxId === undefined) {
+    await injectOverlay(tabId);
+    ctxId = overlayContextIds.get(tabId);
+  }
+  if (ctxId === undefined) return;
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+      contextId: ctxId,
+      expression,
+    });
+  } catch {
+    overlayContextIds.delete(tabId);
+  }
+}
+
+async function attachTab(tabId: number): Promise<void> {
+  if (attachedTabs.has(tabId)) return;
+  const target = { tabId };
+  await chrome.debugger.attach(target, '1.3');
+  attachedTabs.add(tabId);
+  tabControlMode.set(tabId, 'agent');
+
+  await chrome.debugger.sendCommand(target, 'Page.enable').catch(() => {});
+  await chrome.debugger
+    .sendCommand(target, 'Page.setLifecycleEventsEnabled', { enabled: true })
+    .catch(() => {});
+  await chrome.debugger
+    .sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+    .catch(() => {});
+  await chrome.debugger
+    .sendCommand(target, 'WebAuthn.enable', { enableUI: false })
+    .catch(() => {});
+  await chrome.debugger
+    .sendCommand(target, 'FedCm.enable', { disableRejectionDelay: true })
+    .catch(() => {});
+  await chrome.debugger
+    .sendCommand(target, 'Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    })
+    .catch(() => {});
+
+  await ensureAgentTabGroup(tabId);
+  await injectOverlay(tabId);
+  await evalOverlay(
+    tabId,
+    `window.__batonOverlay?.setState(${JSON.stringify({
+      shown: true,
+      active: false,
+      mode: 'agent_idle',
+    })})`,
+  );
+}
+
+async function detachTab(tabId: number): Promise<void> {
+  tabControlMode.delete(tabId);
+  inputBracketDepth.delete(tabId);
+  inputPassingCount.delete(tabId);
+  overlayScriptIds.delete(tabId);
+  overlayContextIds.delete(tabId);
+  oopifSessionsByTab.delete(tabId);
+  if (!attachedTabs.has(tabId)) return;
+  attachedTabs.delete(tabId);
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Input.setIgnoreInputEvents', {
+      ignore: false,
+    });
+  } catch {
+    // ignore
+  }
+  await chrome.debugger.sendCommand({ tabId }, 'WebAuthn.disable').catch(() => {});
+  await chrome.debugger.sendCommand({ tabId }, 'FedCm.disable').catch(() => {});
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {
+    // already detached
+  }
+}
+
+async function detachAllTabs(): Promise<void> {
+  const ids = [...attachedTabs];
+  await Promise.all(ids.map((id) => detachTab(id)));
+}
+
+async function handleHostCall(
+  method: HostMethod,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  switch (method) {
+    case 'tabs.list':
+      return listTabsInfo();
+    case 'tabs.create': {
+      const url = typeof params.url === 'string' ? params.url : 'about:blank';
+      const active = params.active !== false;
+      const created = await chrome.tabs.create({ url, active });
+      if (created.id == null) throw new Error('Failed to create tab');
+      await attachTab(created.id);
+      return {
+        tabId: created.id,
+        windowId: created.windowId,
+        url: created.url ?? url,
+        title: created.title ?? '',
+        active: Boolean(created.active),
+        attached: attachedTabs.has(created.id),
+      } satisfies TabInfo;
+    }
+    case 'tabs.activate': {
+      const tabId = Number(params.tabId);
+      const tab = await chrome.tabs.update(tabId, { active: true });
+      if (tab?.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      return { ok: true };
+    }
+    case 'tabs.close': {
+      const tabId = Number(params.tabId);
+      await detachTab(tabId);
+      await chrome.tabs.remove(tabId);
+      return { ok: true };
+    }
+    case 'tabs.attach': {
+      const tabId = Number(params.tabId);
+      await attachTab(tabId);
+      return { ok: true };
+    }
+    case 'tabs.detach': {
+      const tabId = Number(params.tabId);
+      await detachTab(tabId);
+      return { ok: true };
+    }
+    case 'tabs.sessions': {
+      const tabId = Number(params.tabId);
+      return [...(oopifSessionsByTab.get(tabId)?.values() ?? [])];
+    }
+    case 'input.bracketStart': {
+      const tabId = Number(params.tabId);
+      const next = (inputBracketDepth.get(tabId) ?? 0) + 1;
+      inputBracketDepth.set(tabId, next);
+      if (next === 1 && attachedTabs.has(tabId)) {
+        await evalOverlay(
+          tabId,
+          `window.__batonOverlay?.setState(${JSON.stringify({
+            shown: true,
+            active: true,
+            mode: 'agent_acting',
+          })})`,
+        );
+        await chrome.debugger
+          .sendCommand({ tabId }, 'Input.setIgnoreInputEvents', { ignore: true })
+          .catch(() => {});
+      }
+      return { depth: next };
+    }
+    case 'input.bracketEnd': {
+      const tabId = Number(params.tabId);
+      const cur = inputBracketDepth.get(tabId) ?? 0;
+      const next = Math.max(0, cur - 1);
+      if (next === 0) {
+        inputBracketDepth.delete(tabId);
+        if (attachedTabs.has(tabId)) {
+          await chrome.debugger
+            .sendCommand({ tabId }, 'Input.setIgnoreInputEvents', { ignore: false })
+            .catch(() => {});
+          if (tabControlMode.get(tabId) !== 'user') {
+            await evalOverlay(
+              tabId,
+              `window.__batonOverlay?.setState(${JSON.stringify({
+                shown: true,
+                active: false,
+                mode: 'agent_idle',
+              })})`,
+            );
+          }
+        }
+      } else {
+        inputBracketDepth.set(tabId, next);
+      }
+      return { depth: next };
+    }
+    case 'overlay.state': {
+      const tabId = Number(params.tabId);
+      if (params.mode === 'user_control') {
+        tabControlMode.set(tabId, 'user');
+      } else if (params.mode === 'agent_idle' || params.mode === 'agent_acting') {
+        tabControlMode.set(tabId, 'agent');
+      }
+      const payload = JSON.stringify({
+        shown: params.shown,
+        active: params.active,
+        mode: params.mode,
+        statusText: params.statusText,
+      });
+      await evalOverlay(tabId, `window.__batonOverlay?.setState(${payload})`);
+      return { ok: true };
+    }
+    case 'overlay.requestApproval': {
+      const tabId = Number(params.tabId);
+      inputBracketDepth.delete(tabId);
+      inputPassingCount.delete(tabId);
+      await chrome.debugger
+        .sendCommand({ tabId }, 'Input.setIgnoreInputEvents', { ignore: false })
+        .catch(() => {});
+      const payload = JSON.stringify({
+        approvalId: params.approvalId,
+        title: params.title,
+        detail: params.detail,
+      });
+      await evalOverlay(tabId, `window.__batonOverlay?.requestApproval(${payload})`);
+      return { ok: true };
+    }
+    case 'overlay.pointer': {
+      const tabId = Number(params.tabId);
+      const steps = (params.steps ?? []) as OverlayPointerStep[];
+      await evalOverlay(
+        tabId,
+        `window.__batonOverlay?.pointer(${JSON.stringify(steps)})`,
+      );
+      return { ok: true };
+    }
+  }
+}
+
+async function handleServerMessage(raw: string): Promise<void> {
+  let msg: ServerToExtensionMessage;
+  try {
+    msg = JSON.parse(raw) as ServerToExtensionMessage;
+  } catch {
+    return;
+  }
+
+  if (msg.type === 'ping') {
+    sendToServer({ type: 'pong', ts: msg.ts });
+    return;
+  }
+
+  if (msg.type === 'cdp.send') {
+    const needsPassThrough =
+      PASS_THROUGH_INPUT_METHODS.has(msg.method) &&
+      (inputBracketDepth.get(msg.tabId) ?? 0) > 0;
+    try {
+      if (!attachedTabs.has(msg.tabId)) {
+        await attachTab(msg.tabId);
+      }
+      if (needsPassThrough) {
+        const nextPass = (inputPassingCount.get(msg.tabId) ?? 0) + 1;
+        inputPassingCount.set(msg.tabId, nextPass);
+        if (nextPass === 1) {
+          await chrome.debugger
+            .sendCommand({ tabId: msg.tabId }, 'Input.setIgnoreInputEvents', {
+              ignore: false,
+            })
+            .catch(() => {});
+        }
+      }
+      const target = msg.sessionId
+        ? { tabId: msg.tabId, sessionId: msg.sessionId }
+        : { tabId: msg.tabId };
+      let result: unknown;
+      try {
+        result = await chrome.debugger.sendCommand(
+          target,
+          msg.method,
+          msg.params ?? {},
+        );
+      } finally {
+        if (needsPassThrough) {
+          const curPass = inputPassingCount.get(msg.tabId) ?? 0;
+          const remPass = Math.max(0, curPass - 1);
+          if (remPass === 0) {
+            inputPassingCount.delete(msg.tabId);
+            if ((inputBracketDepth.get(msg.tabId) ?? 0) > 0 && attachedTabs.has(msg.tabId)) {
+              await chrome.debugger
+                .sendCommand({ tabId: msg.tabId }, 'Input.setIgnoreInputEvents', {
+                  ignore: true,
+                })
+                .catch(() => {});
+            }
+          } else {
+            inputPassingCount.set(msg.tabId, remPass);
+          }
+        }
+      }
+      sendToServer({ type: 'cdp.response', id: msg.id, result });
+    } catch (err) {
+      sendToServer({
+        type: 'cdp.response',
+        id: msg.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'host.call') {
+    try {
+      const result = await handleHostCall(msg.method, msg.params);
+      sendToServer({ type: 'host.response', id: msg.id, result });
+    } catch (err) {
+      sendToServer({
+        type: 'host.response',
+        id: msg.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
+function wsUrlToHealthUrl(wsUrl: string): string | null {
+  try {
+    const parsed = new URL(wsUrl);
+    parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+    parsed.pathname = '/health';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function wsUrlToExtensionWsUrl(wsUrl: string): string {
+  try {
+    const parsed = new URL(wsUrl);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/extension';
+    }
+    return parsed.toString();
+  } catch {
+    return wsUrl;
+  }
+}
+
+async function probeHealth(wsUrl: string): Promise<boolean> {
+  const healthUrl = wsUrlToHealthUrl(wsUrl);
+  if (!healthUrl) return false;
+  try {
+    const resp = await fetch(healthUrl, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!resp.ok) return false;
+    const data = (await resp.json()) as { ok?: boolean; service?: string };
+    return Boolean(data?.ok && data?.service === 'browser-baton');
+  } catch {
+    return false;
+  }
+}
+
+async function getCandidateBridgeUrls(): Promise<string[]> {
+  const stored = await getBridgeUrl();
+  try {
+    const parsed = new URL(stored);
+    const isDefault =
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      (parsed.port === '' || parsed.port === '9333') &&
+      (parsed.pathname === '' || parsed.pathname === '/' || parsed.pathname === '/extension');
+    if (isDefault) {
+      return DEFAULT_BRIDGE_PORTS.map((p) => `ws://127.0.0.1:${p}/extension`);
+    }
+  } catch {
+    // ignore
+  }
+  return [wsUrlToExtensionWsUrl(stored)];
+}
+
+function scheduleReconnect(): void {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectBridge();
+  }, reconnectDelayMs);
+  reconnectDelayMs = Math.min(10_000, Math.round(reconnectDelayMs * 1.5));
+}
+
+async function connectBridge(): Promise<void> {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    updateBadge(true);
+    return;
+  }
+  if (ws && ws.readyState === WebSocket.CONNECTING) {
+    return;
+  }
+  if (connectInFlight) {
+    return connectInFlight;
+  }
+
+  connectInFlight = (async () => {
+    const candidates = await getCandidateBridgeUrls();
+    let matchedUrl: string | null = null;
+    for (const candidate of candidates) {
+      if (await probeHealth(candidate)) {
+        matchedUrl = candidate;
+        break;
+      }
+    }
+
+    // No running daemon found via HTTP /health -> schedule backoff without calling new WebSocket()
+    // so Chrome DevTools Errors stays clean of ERR_CONNECTION_REFUSED spam.
+    if (!matchedUrl) {
+      updateBadge(false);
+      scheduleReconnect();
+      return;
+    }
+
+    try {
+      ws = new WebSocket(matchedUrl);
+    } catch {
+      updateBadge(false);
+      scheduleReconnect();
+      return;
+    }
+
+    const socket = ws;
+
+    socket.addEventListener('open', async () => {
+      reconnectDelayMs = 2000;
+      updateBadge(true);
+      const tabs = await listTabsInfo();
+      sendToServer({
+        type: 'hello',
+        extensionVersion: chrome.runtime.getManifest().version,
+        tabs,
+      });
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          sendToServer({ type: 'pong', ts: Date.now() });
+        }
+      }, 20_000);
+    });
+
+    socket.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') {
+        void handleServerMessage(ev.data);
+      }
+    });
+
+    socket.addEventListener('close', () => {
+      if (ws === socket) ws = null;
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      updateBadge(false);
+      scheduleReconnect();
+    });
+
+    socket.addEventListener('error', () => {
+      // close event will follow
+    });
+  })().finally(() => {
+    connectInFlight = null;
+  });
+
+  return connectInFlight;
+}
+
+// Forward CDP events + handle Take Control and JS dialogs
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (tabId == null) return;
+
+  if (method === 'Page.javascriptDialogOpening') {
+    const type = (params as { type?: string } | undefined)?.type;
+    void chrome.debugger
+      .sendCommand({ tabId }, 'Page.handleJavaScriptDialog', {
+        accept: type === 'alert',
+      })
+      .catch(() => {});
+  }
+
+  if (method === 'Runtime.bindingCalled') {
+    const p = params as { name?: string; payload?: string } | undefined;
+    if (p?.name === '__batonOverlayEvent') {
+      if (p.payload && p.payload.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(p.payload) as {
+            kind?: string;
+            approvalId?: string;
+            approved?: boolean;
+          };
+          if (parsed?.kind === 'approvalDecision') {
+            if (tabControlMode.get(tabId) !== 'user') {
+              void evalOverlay(
+                tabId,
+                `window.__batonOverlay?.setState(${JSON.stringify({
+                  shown: true,
+                  active: false,
+                  mode: 'agent_idle',
+                })})`,
+              );
+            }
+            sendToServer({
+              type: 'approval.decision',
+              tabId,
+              approvalId: String(parsed.approvalId ?? ''),
+              approved: Boolean(parsed.approved),
+            });
+            return;
+          }
+        } catch {
+          // fall through
+        }
+      }
+      if (p.payload === 'takeControl') {
+        tabControlMode.set(tabId, 'user');
+        inputBracketDepth.delete(tabId);
+        inputPassingCount.delete(tabId);
+        void chrome.debugger
+          .sendCommand({ tabId }, 'Input.setIgnoreInputEvents', { ignore: false })
+          .catch(() => {});
+        void chrome.debugger
+          .sendCommand({ tabId }, 'WebAuthn.disable')
+          .catch(() => {});
+        void evalOverlay(
+          tabId,
+          `window.__batonOverlay?.setState(${JSON.stringify({
+            shown: true,
+            active: false,
+            mode: 'user_control',
+          })})`,
+        );
+        sendToServer({ type: 'takeover.userPaused', tabId });
+        return;
+      }
+      if (p.payload === 'giveControlBack') {
+        tabControlMode.set(tabId, 'agent');
+        void chrome.debugger
+          .sendCommand({ tabId }, 'WebAuthn.enable', { enableUI: false })
+          .catch(() => {});
+        void evalOverlay(
+          tabId,
+          `window.__batonOverlay?.setState(${JSON.stringify({
+            shown: true,
+            active: false,
+            mode: 'agent_idle',
+          })})`,
+        );
+        sendToServer({ type: 'takeover.userResumed', tabId, reason: 'button' });
+        return;
+      }
+    }
+  }
+
+  if (method === 'Target.attachedToTarget') {
+    const p = params as {
+      sessionId?: string;
+      targetInfo?: { targetId?: string; type?: string; url?: string };
+    } | undefined;
+    if (p?.sessionId && p.targetInfo?.type === 'iframe') {
+      let map = oopifSessionsByTab.get(tabId);
+      if (!map) {
+        map = new Map();
+        oopifSessionsByTab.set(tabId, map);
+      }
+      map.set(p.sessionId, {
+        sessionId: p.sessionId,
+        targetId: p.targetInfo.targetId ?? p.sessionId,
+        url: p.targetInfo.url ?? '',
+      });
+    }
+  }
+
+  if (method === 'Target.detachedFromTarget') {
+    const p = params as { sessionId?: string } | undefined;
+    if (p?.sessionId) {
+      oopifSessionsByTab.get(tabId)?.delete(p.sessionId);
+    }
+  }
+
+  if (method === 'Page.frameNavigated') {
+    const frame = (params as { frame?: { parentId?: string } } | undefined)?.frame;
+    if (frame && !frame.parentId) {
+      overlayContextIds.delete(tabId);
+      void (async () => {
+        await injectOverlay(tabId);
+        const mode = tabControlMode.get(tabId) === 'user' ? 'user_control' : 'agent_idle';
+        await evalOverlay(
+          tabId,
+          `window.__batonOverlay?.setState(${JSON.stringify({
+            shown: true,
+            active: false,
+            mode,
+          })})`,
+        );
+      })();
+    }
+  }
+
+  sendToServer({
+    type: 'cdp.event',
+    tabId,
+    method,
+    params: params as Record<string, unknown> | undefined,
+    sessionId: source.sessionId,
+  });
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  const tabId = source.tabId;
+  if (tabId == null) return;
+  attachedTabs.delete(tabId);
+  tabControlMode.delete(tabId);
+  inputBracketDepth.delete(tabId);
+  inputPassingCount.delete(tabId);
+  overlayScriptIds.delete(tabId);
+  overlayContextIds.delete(tabId);
+  oopifSessionsByTab.delete(tabId);
+  sendToServer({ type: 'tab.detached', tabId, reason });
+});
+
+chrome.tabs.onActivated.addListener(({ tabId: activeTabId }) => {
+  for (const tabId of attachedTabs) {
+    if (tabId !== activeTabId && tabControlMode.get(tabId) === 'user') {
+      tabControlMode.set(tabId, 'agent');
+      void chrome.debugger
+        .sendCommand({ tabId }, 'WebAuthn.enable', { enableUI: false })
+        .catch(() => {});
+      void evalOverlay(
+        tabId,
+        `window.__batonOverlay?.setState(${JSON.stringify({
+          shown: true,
+          active: false,
+          mode: 'agent_idle',
+        })})`,
+      );
+      sendToServer({ type: 'takeover.userResumed', tabId, reason: 'tab_switched' });
+    }
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  attachedTabs.delete(tabId);
+  tabControlMode.delete(tabId);
+  inputBracketDepth.delete(tabId);
+  inputPassingCount.delete(tabId);
+  overlayScriptIds.delete(tabId);
+  overlayContextIds.delete(tabId);
+  oopifSessionsByTab.delete(tabId);
+});
+
+// Popup messaging
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === 'popup.getState') {
+    void (async () => {
+      const wsUrl = await getBridgeUrl();
+      const tabs = await listTabsInfo();
+      const connected = Boolean(ws && ws.readyState === WebSocket.OPEN);
+      updateBadge(connected);
+      sendResponse({
+        connected,
+        wsUrl,
+        attachedTabs: tabs.filter((t) => t.attached),
+      });
+    })();
+    return true;
+  }
+  if (msg?.type === 'popup.connect') {
+    void (async () => {
+      reconnectDelayMs = 2000;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      await connectBridge();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === 'popup.setWsUrl') {
+    void (async () => {
+      await chrome.storage.local.set({ [WS_URL_STORAGE_KEY]: msg.wsUrl });
+      reconnectDelayMs = 2000;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (ws) ws.close();
+      await connectBridge();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === 'popup.detachAll') {
+    void (async () => {
+      await detachAllTabs();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  return false;
+});
+
+// Keepalive alarm
+chrome.alarms.get('baton-keepalive').then((alarm) => {
+  if (!alarm) chrome.alarms.create('baton-keepalive', { periodInMinutes: 1 });
+});
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === 'baton-keepalive') {
+    if (!ws && !reconnectTimer) {
+      void connectBridge();
+    }
+  }
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  updateBadge(Boolean(ws && ws.readyState === WebSocket.OPEN));
+  void connectBridge();
+});
+chrome.runtime.onStartup.addListener(() => {
+  updateBadge(Boolean(ws && ws.readyState === WebSocket.OPEN));
+  void connectBridge();
+});
+
+updateBadge(false);
+void connectBridge();

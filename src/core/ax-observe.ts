@@ -1,0 +1,627 @@
+import type {
+  ObservationResult,
+  ObservationSignal,
+  OopifSessionInfo,
+  Viewport,
+} from '../shared/protocol.js';
+import type { CdpTransport } from './cdp.js';
+import type { RefRegistry } from './refs.js';
+
+export interface AXValue {
+  type?: string;
+  value?: unknown;
+}
+
+export interface AXProperty {
+  name: string;
+  value: AXValue;
+}
+
+export interface AXNode {
+  nodeId: string;
+  ignored?: boolean;
+  role?: AXValue;
+  name?: AXValue;
+  value?: AXValue;
+  description?: AXValue;
+  properties?: AXProperty[];
+  childIds?: string[];
+  parentId?: string;
+  backendDOMNodeId?: number;
+  frameId?: string;
+}
+
+interface FrameTreeNode {
+  frame: {
+    id: string;
+    url: string;
+    name?: string;
+    securityOrigin?: string;
+  };
+  childFrames?: FrameTreeNode[];
+}
+
+interface DOMSnapshotResult {
+  documents?: Array<{
+    frameId?: number;
+    nodes?: {
+      backendNodeId?: number[];
+      nodeName?: number[];
+      attributes?: number[][];
+      isClickable?: { index?: number[] };
+      inputChecked?: { index?: number[] };
+    };
+    layout?: {
+      nodeIndex?: number[];
+      bounds?: number[][];
+    };
+  }>;
+  strings?: string[];
+}
+
+interface LayoutMetricsResult {
+  visualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+    scale?: number;
+  };
+  cssVisualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+    scale?: number;
+  };
+  contentSize?: {
+    width?: number;
+    height?: number;
+  };
+  cssContentSize?: {
+    width?: number;
+    height?: number;
+  };
+}
+
+const INTERACTIVE_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'listbox',
+  'option',
+  'checkbox',
+  'radio',
+  'switch',
+  'slider',
+  'spinbutton',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'treeitem',
+]);
+
+const STRUCTURAL_ROLES_WITH_SEMANTICS = new Set([
+  'heading',
+  'dialog',
+  'alertdialog',
+  'alert',
+  'navigation',
+  'main',
+  'form',
+  'table',
+  'row',
+  'cell',
+  'columnheader',
+  'rowheader',
+  'img',
+  'status',
+  'progressbar',
+]);
+
+const NOISE_ROLES = new Set([
+  'none',
+  'presentation',
+  'generic',
+  'InlineTextBox',
+  'LineBreak',
+  'StaticText',
+  'RootWebArea',
+  'WebArea',
+]);
+
+function flattenFrameIds(node?: FrameTreeNode): string[] {
+  if (!node) return [];
+  const ids = node.frame?.id ? [node.frame.id] : [];
+  for (const child of node.childFrames ?? []) {
+    ids.push(...flattenFrameIds(child));
+  }
+  return ids;
+}
+
+function getProp(node: AXNode, propName: string): unknown {
+  const prop = node.properties?.find((p) => p.name === propName);
+  return prop?.value?.value;
+}
+
+function truncateText(input: string, max = 120): string {
+  const collapsed = input
+    .replace(/[\u200b\u00ad]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (collapsed.length <= max) return collapsed;
+  return `${collapsed.slice(0, max - 1)}…`;
+}
+
+function formatAttrString(
+  node: AXNode,
+  isClickableFromSnapshot: boolean,
+): string[] {
+  const attrs: string[] = [];
+  const role = String(node.role?.value ?? '');
+  const val = node.value?.value;
+  if (val !== undefined && val !== null && String(val) !== '') {
+    const isPassword = getProp(node, 'inputType') === 'password' || role === 'password';
+    attrs.push(`value=${JSON.stringify(isPassword ? '••••••' : truncateText(String(val), 80))}`);
+  }
+  if (getProp(node, 'focused') === true) attrs.push('focused');
+  if (getProp(node, 'disabled') === true) attrs.push('disabled');
+  if (getProp(node, 'required') === true) attrs.push('required');
+  if (getProp(node, 'readonly') === true) attrs.push('readonly');
+
+  const checked = getProp(node, 'checked');
+  if (checked === true || checked === 'true') attrs.push('checked=true');
+  else if (checked === 'mixed') attrs.push('checked=mixed');
+
+  const selected = getProp(node, 'selected');
+  if (selected === true) attrs.push('selected=true');
+
+  const expanded = getProp(node, 'expanded');
+  if (typeof expanded === 'boolean') attrs.push(`expanded=${expanded}`);
+
+  const level = getProp(node, 'level');
+  if (role === 'heading' && typeof level === 'number') attrs.push(`level=${level}`);
+
+  if (isClickableFromSnapshot && !INTERACTIVE_ROLES.has(role)) {
+    attrs.push('clickable');
+  }
+  return attrs;
+}
+
+export interface ObservePageOptions {
+  maxDepth?: number;
+  maxLines?: number;
+  offsetLines?: number;
+}
+
+function extractFallbackLabelFromAttrs(
+  attrPairs: number[],
+  strings: string[],
+): string | undefined {
+  const byName = new Map<string, string>();
+  for (let i = 0; i + 1 < attrPairs.length; i += 2) {
+    const k = strings[attrPairs[i]];
+    const v = strings[attrPairs[i + 1]];
+    if (k && v && v.trim()) {
+      byName.set(k.toLowerCase(), v.trim());
+    }
+  }
+  const srcVal = byName.get('src');
+  const srcBase = srcVal
+    ? srcVal.split('?')[0]?.split('#')[0]?.split('/').filter(Boolean).pop()
+    : undefined;
+
+  const candidates = [
+    byName.get('aria-label'),
+    byName.get('title'),
+    byName.get('alt'),
+    byName.get('placeholder'),
+    byName.get('value'),
+    srcBase,
+    byName.get('name'),
+    byName.get('id'),
+  ];
+  for (const c of candidates) {
+    if (c && c.trim().length > 0) return c.trim();
+  }
+  return undefined;
+}
+
+function countDescendantOptions(
+  root: AXNode,
+  nodeMap: Map<string, AXNode>,
+  seen = new Set<string>(),
+): number {
+  let count = 0;
+  for (const childId of root.childIds ?? []) {
+    if (seen.has(childId)) continue;
+    seen.add(childId);
+    const child = nodeMap.get(childId);
+    if (!child) continue;
+    const role = String(child.role?.value ?? '');
+    if (role === 'option' || role === 'MenuListOption') {
+      count++;
+    } else {
+      count += countDescendantOptions(child, nodeMap, seen);
+    }
+  }
+  return count;
+}
+
+export async function observePage(
+  transport: CdpTransport,
+  refs: RefRegistry,
+  tabId: number,
+  options: ObservePageOptions = {},
+): Promise<ObservationResult> {
+  const maxDepth = options.maxDepth ?? 16;
+  const maxLines = Math.max(1, options.maxLines ?? 450);
+  const offsetLines = Math.max(0, options.offsetLines ?? 0);
+  const internalCap = Math.min(4000, offsetLines + maxLines + 2000);
+
+  const generation = refs.beginSnapshot(tabId);
+
+  const [frameTreeRes, layoutMetrics, pageMeta, snapshotRes] = await Promise.all([
+    transport
+      .send<{ frameTree?: FrameTreeNode }>(tabId, 'Page.getFrameTree')
+      .catch(() => ({ frameTree: undefined })),
+    transport
+      .send<LayoutMetricsResult>(tabId, 'Page.getLayoutMetrics')
+      .catch(() => ({}) as LayoutMetricsResult),
+    transport
+      .send<{ result?: { value?: { url: string; title: string; signals: ObservationSignal[] } } }>(
+        tabId,
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const collectAll = (root) => {
+              const out = [];
+              if (!root || !root.querySelectorAll) return out;
+              for (const el of root.querySelectorAll('*')) {
+                out.push(el);
+                if (el.shadowRoot) out.push(...collectAll(el.shadowRoot));
+              }
+              return out;
+            };
+            const allEls = collectAll(document);
+            const inputs = allEls.filter(el => el.tagName === 'INPUT');
+            const iframes = allEls.filter(el => el.tagName === 'IFRAME');
+            const signals = [];
+            const hasPassword = inputs.some(i => i.type === 'password' && (i.offsetParent !== null || (typeof i.checkVisibility === 'function' && i.checkVisibility())));
+            if (hasPassword) signals.push({ kind: 'passwordInputPresent' });
+            const hasOtp = inputs.some(i =>
+              i.autocomplete === 'one-time-code' ||
+              /otp|2fa|verification.?code|passcode/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || ''))
+            );
+            if (hasOtp) signals.push({ kind: 'oneTimeCodeInputPresent' });
+            const hasCc = inputs.some(i =>
+              (i.autocomplete || '').startsWith('cc-') ||
+              /card.?number|cvv|cvc/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || ''))
+            );
+            if (hasCc) signals.push({ kind: 'ccNumberInputPresent' });
+            const href = location.href.toLowerCase();
+            if (/checkout|payment|billing/.test(href)) signals.push({ kind: 'checkoutPage' });
+            if (/login|signin|sign-in|auth/.test(href) && hasPassword) signals.push({ kind: 'signInPage' });
+            const bodyText = document.body ? document.body.innerText : '';
+            const isVisibleFrame = (f) => {
+              const st = window.getComputedStyle(f);
+              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
+                return false;
+              }
+              const r = f.getBoundingClientRect();
+              return r.width >= 30 && r.height >= 30;
+            };
+            const hasCaptchaFrame = iframes.some(
+              (f) => /recaptcha|hcaptcha|turnstile/i.test(f.src || '') && isVisibleFrame(f),
+            );
+            const hasChallengeText =
+              bodyText.length < 4000 &&
+              /\\b(I am human|Verify you are human|Check the box to continue)\\b/i.test(bodyText);
+            if (/checkpoint\\/|\\/captcha|\\/challenge|cf-chl/i.test(href) || hasCaptchaFrame || hasChallengeText) {
+              signals.push({ kind: 'botCheck' });
+            }
+            return { url: location.href, title: document.title || '', signals };
+          })()`,
+          returnByValue: true,
+        },
+      )
+      .catch(() => undefined),
+    transport
+      .send<DOMSnapshotResult>(tabId, 'DOMSnapshot.captureSnapshot', {
+        computedStyles: [],
+        includeDOMRects: true,
+      })
+      .catch(() => undefined),
+  ]);
+
+  const frameIds = flattenFrameIds(frameTreeRes.frameTree);
+  const mainFrameId = frameTreeRes.frameTree?.frame.id ?? 'main';
+
+  // Build clickable/bounds/attributes lookup from DOMSnapshot first so hidden iframes can be skipped
+  const clickableBackendIds = new Set<number>();
+  const layoutBackendIds = new Set<number>();
+  const visibleLayoutBackendIds = new Set<number>();
+  const tagByBackendId = new Map<number, string>();
+  const fallbackLabelByBackendId = new Map<number, string>();
+  if (snapshotRes?.documents) {
+    const strings = snapshotRes.strings ?? [];
+    for (const doc of snapshotRes.documents) {
+      const backendIds = doc.nodes?.backendNodeId ?? [];
+      const nodeNames = doc.nodes?.nodeName ?? [];
+      const attrLists = doc.nodes?.attributes ?? [];
+      for (let i = 0; i < backendIds.length; i++) {
+        const bId = backendIds[i];
+        const nameIdx = nodeNames[i];
+        if (typeof bId === 'number' && typeof nameIdx === 'number' && strings[nameIdx]) {
+          tagByBackendId.set(bId, strings[nameIdx].toLowerCase());
+        }
+        if (typeof bId === 'number' && Array.isArray(attrLists[i])) {
+          const fb = extractFallbackLabelFromAttrs(attrLists[i], strings);
+          if (fb) fallbackLabelByBackendId.set(bId, fb);
+        }
+      }
+      for (const idx of doc.nodes?.isClickable?.index ?? []) {
+        const bId = backendIds[idx];
+        if (typeof bId === 'number') clickableBackendIds.add(bId);
+      }
+      const layoutIndices = doc.layout?.nodeIndex ?? [];
+      const layoutBounds = doc.layout?.bounds ?? [];
+      for (let i = 0; i < layoutIndices.length; i++) {
+        const nodeIdx = layoutIndices[i];
+        const bId = backendIds[nodeIdx];
+        if (typeof bId === 'number') {
+          layoutBackendIds.add(bId);
+          const b = layoutBounds[i];
+          if (!b || (b[2] > 0 && b[3] > 0)) {
+            visibleLayoutBackendIds.add(bId);
+          }
+        }
+      }
+    }
+  }
+
+  // Fetch AX tree for main frame and visible child frames
+  const axByFrame: Array<{
+    frameId: string;
+    sessionId?: string;
+    url?: string;
+    nodes: AXNode[];
+  }> = [];
+  if (frameIds.length <= 1) {
+    const res = await transport.send<{ nodes?: AXNode[] }>(
+      tabId,
+      'Accessibility.getFullAXTree',
+      {},
+    );
+    axByFrame.push({ frameId: mainFrameId, nodes: res.nodes ?? [] });
+  } else {
+    const results = await Promise.all(
+      frameIds.slice(0, 16).map(async (frameId) => {
+        try {
+          if (frameId !== mainFrameId && layoutBackendIds.size > 0) {
+            const owner = await transport
+              .send<{ backendNodeId?: number }>(tabId, 'DOM.getFrameOwner', { frameId })
+              .catch(() => undefined);
+            if (
+              owner?.backendNodeId !== undefined &&
+              !visibleLayoutBackendIds.has(owner.backendNodeId)
+            ) {
+              return { frameId, nodes: [] };
+            }
+          }
+          const res = await transport.send<{ nodes?: AXNode[] }>(
+            tabId,
+            'Accessibility.getFullAXTree',
+            { frameId },
+          );
+          return { frameId, nodes: res.nodes ?? [] };
+        } catch {
+          return { frameId, nodes: [] };
+        }
+      }),
+    );
+    axByFrame.push(...results);
+  }
+
+  // Also fetch cross-origin OOPIF sessions attached via Target.setAutoAttach
+  const oopifSessionsRaw = await transport
+    .hostCall('tabs.sessions', { tabId })
+    .catch(() => []);
+  const oopifSessions = Array.isArray(oopifSessionsRaw)
+    ? (oopifSessionsRaw as OopifSessionInfo[])
+    : [];
+  if (oopifSessions.length > 0) {
+    const oopifResults = await Promise.all(
+      oopifSessions.slice(0, 8).map(async (s) => {
+        if (!s?.sessionId) return { frameId: '', sessionId: undefined, url: undefined, nodes: [] };
+        try {
+          const res = await transport.send<{ nodes?: AXNode[] }>(
+            tabId,
+            'Accessibility.getFullAXTree',
+            {},
+            s.sessionId,
+          );
+          return {
+            frameId: s.targetId || s.sessionId,
+            sessionId: s.sessionId,
+            url: s.url,
+            nodes: res.nodes ?? [],
+          };
+        } catch {
+          return { frameId: s.targetId || s.sessionId, sessionId: s.sessionId, url: s.url, nodes: [] };
+        }
+      }),
+    );
+    axByFrame.push(...oopifResults.filter((r) => r.nodes.length > 0));
+  }
+
+  const allLines: string[] = [];
+
+  for (const { frameId, sessionId, url: oopifUrl, nodes } of axByFrame) {
+    if (nodes.length === 0) continue;
+    const frameHeader =
+      sessionId
+        ? `[oopif sessionId=${sessionId} url=${truncateText(oopifUrl || '', 80)}]`
+        : frameId !== mainFrameId
+          ? `[iframe frameId=${frameId}]`
+          : null;
+    const beforeLen = allLines.length;
+
+    const nodeMap = new Map<string, AXNode>();
+    for (const n of nodes) nodeMap.set(n.nodeId, n);
+
+    const roots = nodes.filter((n) => !n.parentId || !nodeMap.has(n.parentId));
+    const visited = new Set<string>();
+
+    const walk = (node: AXNode, depth: number) => {
+      if (allLines.length >= internalCap || depth > maxDepth || visited.has(node.nodeId)) {
+        return;
+      }
+      visited.add(node.nodeId);
+
+      const role = String(node.role?.value ?? '');
+      const name = truncateText(String(node.name?.value ?? ''), 120);
+      const bId = node.backendDOMNodeId;
+      const isClickable = !sessionId && bId !== undefined && clickableBackendIds.has(bId);
+      const hasLayout =
+        Boolean(sessionId) ||
+        layoutBackendIds.size === 0 ||
+        bId === undefined ||
+        layoutBackendIds.has(bId);
+
+      const isInteractive = INTERACTIVE_ROLES.has(role) || isClickable;
+      const isSemantic = STRUCTURAL_ROLES_WITH_SEMANTICS.has(role);
+      const isHidden = getProp(node, 'hidden') === true;
+
+      const expandedProp = getProp(node, 'expanded');
+      const isClosedSelectContainer =
+        (role === 'combobox' || role === 'listbox' || role === 'MenuListPopup') &&
+        (expandedProp === false ||
+          (!sessionId &&
+            bId !== undefined &&
+            tagByBackendId.get(bId) === 'select' &&
+            expandedProp !== true));
+      const collapsedOptionCount = isClosedSelectContainer
+        ? countDescendantOptions(node, nodeMap)
+        : 0;
+      const shouldCollapseOptions = collapsedOptionCount > 8;
+
+      let emittedHere = false;
+      if (
+        !node.ignored &&
+        !isHidden &&
+        !NOISE_ROLES.has(role) &&
+        (isInteractive || (isSemantic && name.length > 0))
+      ) {
+        let refSuffix = '';
+        if (bId !== undefined && (isInteractive || isSemantic)) {
+          const ref = refs.register(tabId, {
+            frameId,
+            sessionId,
+            backendNodeId: bId,
+            role,
+            name,
+            tagName: sessionId ? undefined : tagByBackendId.get(bId),
+            value:
+              node.value?.value !== undefined ? String(node.value.value) : undefined,
+          });
+          refSuffix = ` [ref=${ref}]`;
+        }
+
+        const attrs = formatAttrString(node, isClickable);
+        if (isInteractive && name.length === 0 && bId !== undefined) {
+          const fb = fallbackLabelByBackendId.get(bId);
+          if (fb) attrs.push(`labelHint=${JSON.stringify(truncateText(fb, 60))}`);
+        }
+        if (shouldCollapseOptions) {
+          attrs.push(`options=${collapsedOptionCount} (collapsed)`);
+        }
+
+        const namePart = name ? ` ${JSON.stringify(name)}` : '';
+        const attrPart = attrs.length > 0 ? ` (${attrs.join(', ')})` : '';
+        const offscreenHint = !hasLayout && isInteractive ? ' [offscreen/no-box]' : '';
+        const indent = '  '.repeat(Math.min(depth, 10));
+        allLines.push(`${indent}- ${role}${namePart}${refSuffix}${attrPart}${offscreenHint}`);
+        emittedHere = true;
+      } else if (
+        !node.ignored &&
+        !isHidden &&
+        role === 'StaticText' &&
+        name.length > 0 &&
+        depth <= 6
+      ) {
+        // Include concise static text only when short and non-redundant
+        const parent = node.parentId ? nodeMap.get(node.parentId) : undefined;
+        const parentName = truncateText(String(parent?.name?.value ?? ''), 120);
+        if (name !== parentName && name.length >= 2) {
+          const indent = '  '.repeat(Math.min(depth, 10));
+          allLines.push(`${indent}- text ${JSON.stringify(name)}`);
+          emittedHere = true;
+        }
+      }
+
+      if (shouldCollapseOptions) {
+        return;
+      }
+
+      const nextDepth = emittedHere ? depth + 1 : depth;
+      for (const childId of node.childIds ?? []) {
+        const child = nodeMap.get(childId);
+        if (child) walk(child, nextDepth);
+      }
+    };
+
+    for (const root of roots) {
+      walk(root, 0);
+    }
+    if (frameHeader && allLines.length > beforeLen) {
+      allLines.splice(beforeLen, 0, frameHeader);
+    }
+  }
+
+  const vv = layoutMetrics.cssVisualViewport ?? layoutMetrics.visualViewport ?? {};
+  const cs = layoutMetrics.cssContentSize ?? layoutMetrics.contentSize ?? {};
+  const pixelHeight = Math.round(vv.clientHeight ?? 0);
+  const contentHeight = Math.round(cs.height ?? 0);
+
+  const viewport: Viewport = {
+    deviceScaleFactor: Number(vv.scale ?? 1),
+    scrollX: Math.round(vv.pageX ?? 0),
+    scrollY: Math.round(vv.pageY ?? 0),
+    scrollMaxY: Math.max(0, contentHeight - pixelHeight),
+    pixelWidth: Math.round(vv.clientWidth ?? 0),
+    pixelHeight,
+  };
+
+  const url = pageMeta?.result?.value?.url ?? frameTreeRes.frameTree?.frame.url ?? '';
+  const title = pageMeta?.result?.value?.title ?? '';
+  const signals = pageMeta?.result?.value?.signals ?? [];
+
+  const totalLines = allLines.length;
+  const sliced = allLines.slice(offsetLines, offsetLines + maxLines);
+  const truncated = offsetLines + maxLines < totalLines;
+  const nextOffset = truncated ? offsetLines + maxLines : undefined;
+
+  if (truncated) {
+    sliced.push(
+      `... [truncated: showing lines ${offsetLines + 1}-${offsetLines + sliced.length} of ${totalLines}; pass offsetLines=${nextOffset} to continue]`,
+    );
+  }
+
+  return {
+    tabId,
+    url,
+    title,
+    generation,
+    viewport,
+    signals,
+    treeText: sliced.join('\n'),
+    refCount: refs.getRefCount(tabId),
+    truncated,
+    nextOffset,
+    totalLines,
+  };
+}

@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Baton",
+  "version": "0.5.0",
+  "description": "CDP-based browser control bridge with instant human takeover overlay and multi-agent MCP support.",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Browser Baton",
+    "default_popup": "popup/index.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "webNavigation",
+    "storage",
+    "alarms"
+  ]
+}

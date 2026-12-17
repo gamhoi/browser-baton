@@ -1,0 +1,54 @@
+{
+  "name": "browser-baton",
+  "version": "0.5.0",
+  "license": "MIT",
+  "description": "Cross-platform browser-control MCP Server and Chromium MV3 Extension with AXTree refs, human-in-the-loop takeover, and multi-agent shared daemon.",
+  "keywords": [
+    "mcp",
+    "browser",
+    "automation",
+    "chrome-extension",
+    "cdp",
+    "ai-agent",
+    "human-in-the-loop"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gamhoi/browser-baton.git"
+  },
+  "homepage": "https://github.com/gamhoi/browser-baton#readme",
+  "bugs": {
+    "url": "https://github.com/gamhoi/browser-baton/issues"
+  },
+  "type": "module",
+  "main": "dist/server/index.js",
+  "bin": {
+    "browser-baton": "dist/server/index.js"
+  },
+  "files": [
+    "dist/server"
+  ],
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --import tsx test/*.test.ts",
+    "start": "node dist/server/index.js",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.312",
+    "@types/node": "^22.14.0",
+    "@types/ws": "^8.18.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

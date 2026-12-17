@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Browser Baton</title>
+    <style>
+      body {
+        width: 320px;
+        margin: 0;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+        font-size: 13px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .title {
+        font-weight: 700;
+        font-size: 14px;
+      }
+      .badge {
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        background: #334155;
+        color: #cbd5e1;
+      }
+      .badge.connected {
+        background: rgba(34, 197, 94, 0.2);
+        color: #4ade80;
+      }
+      .badge.standby {
+        background: rgba(100, 116, 139, 0.25);
+        color: #94a3b8;
+      }
+      button.connect {
+        width: 100%;
+        background: #16a34a;
+        margin-bottom: 10px;
+      }
+      button.connect:hover {
+        background: #15803d;
+      }
+      label {
+        display: block;
+        font-size: 11px;
+        color: #94a3b8;
+        margin-bottom: 4px;
+      }
+      .row {
+        display: flex;
+        gap: 6px;
+        margin-bottom: 12px;
+      }
+      input {
+        flex: 1;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #f8fafc;
+        font-size: 12px;
+      }
+      button {
+        border: none;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        background: #2563eb;
+        color: #ffffff;
+      }
+      button.danger {
+        width: 100%;
+        background: #ef4444;
+        margin-top: 8px;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+        margin: 6px 0 0;
+        max-height: 140px;
+        overflow-y: auto;
+      }
+      li {
+        padding: 6px 8px;
+        border-radius: 6px;
+        background: #1e293b;
+        margin-bottom: 4px;
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .empty {
+        color: #64748b;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="title">Browser Baton</div>
+      <span id="statusBadge" class="badge">Standby</span>
+    </div>
+
+    <button id="connectBtn" class="connect" style="display: none;">Connect to MCP Bridge</button>
+
+    <label for="wsUrl">MCP Bridge WebSocket URL</label>
+    <div class="row">
+      <input id="wsUrl" type="text" value="ws://127.0.0.1:9333" />
+      <button id="saveBtn">Save</button>
+    </div>
+
+    <label>Attached Tabs</label>
+    <ul id="tabList"></ul>
+    <div id="emptyTabs" class="empty">No active controlled tabs.</div>
+
+    <button id="detachAllBtn" class="danger">Detach All (Emergency Stop)</button>
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>
