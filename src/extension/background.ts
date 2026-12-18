@@ -19,6 +19,28 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
 let reconnectDelayMs = 2000;
 let agentGroupId: number | null = null;
+let focusedWindowId: number = chrome.windows.WINDOW_ID_NONE;
+let focusedWindowSince = 0;
+const WINDOW_FOCUS_GRACE_MS = 350;
+
+chrome.windows.getLastFocused({}, (win) => {
+  if (win?.focused && win.id != null) {
+    focusedWindowId = win.id;
+    focusedWindowSince = Date.now() - WINDOW_FOCUS_GRACE_MS;
+  }
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    focusedWindowId = chrome.windows.WINDOW_ID_NONE;
+    focusedWindowSince = 0;
+    return;
+  }
+  if (windowId !== focusedWindowId) {
+    focusedWindowId = windowId;
+    focusedWindowSince = Date.now();
+  }
+});
 
 function updateBadge(connected: boolean): void {
   void chrome.action
@@ -35,6 +57,27 @@ const overlayScriptIds = new Map<number, string>();
 const overlayContextIds = new Map<number, number>();
 const inputBracketDepth = new Map<number, number>();
 const inputPassingCount = new Map<number, number>();
+
+function activateUserControl(tabId: number): void {
+  tabControlMode.set(tabId, 'user');
+  inputBracketDepth.delete(tabId);
+  inputPassingCount.delete(tabId);
+  void chrome.debugger
+    .sendCommand({ tabId }, 'Input.setIgnoreInputEvents', { ignore: false })
+    .catch(() => {});
+  void chrome.debugger
+    .sendCommand({ tabId }, 'WebAuthn.disable')
+    .catch(() => {});
+  void evalOverlay(
+    tabId,
+    `window.__batonOverlay?.setState(${JSON.stringify({
+      shown: true,
+      active: false,
+      mode: 'user_control',
+    })})`,
+  );
+  sendToServer({ type: 'takeover.userPaused', tabId });
+}
 const oopifSessionsByTab = new Map<number, Map<string, OopifSessionInfo>>();
 
 const PASS_THROUGH_INPUT_METHODS = new Set([
@@ -662,24 +705,22 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         }
       }
       if (p.payload === 'takeControl') {
-        tabControlMode.set(tabId, 'user');
-        inputBracketDepth.delete(tabId);
-        inputPassingCount.delete(tabId);
-        void chrome.debugger
-          .sendCommand({ tabId }, 'Input.setIgnoreInputEvents', { ignore: false })
-          .catch(() => {});
-        void chrome.debugger
-          .sendCommand({ tabId }, 'WebAuthn.disable')
-          .catch(() => {});
-        void evalOverlay(
-          tabId,
-          `window.__batonOverlay?.setState(${JSON.stringify({
-            shown: true,
-            active: false,
-            mode: 'user_control',
-          })})`,
-        );
-        sendToServer({ type: 'takeover.userPaused', tabId });
+        activateUserControl(tabId);
+        return;
+      }
+      if (p.payload === 'takeControlPage') {
+        void (async () => {
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          const now = Date.now();
+          const isStablyFocused =
+            tab?.windowId != null &&
+            tab.windowId === focusedWindowId &&
+            now - focusedWindowSince >= WINDOW_FOCUS_GRACE_MS;
+          if (!isStablyFocused) {
+            return;
+          }
+          activateUserControl(tabId);
+        })();
         return;
       }
       if (p.payload === 'giveControlBack') {

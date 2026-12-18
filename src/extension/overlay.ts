@@ -343,13 +343,21 @@ declare global {
     shield.addEventListener('wheel', blockScroll, { passive: false });
     shield.addEventListener('touchmove', blockScroll, { passive: false });
 
-    // Clicking anywhere on the controlled page immediately switches to user control
+    // Absorb mouse-down without prematurely seizing control so bringing a
+    // background Chrome window to the foreground does not trigger takeover.
     shield.addEventListener('pointerdown', (e) => {
       if (ui.mode !== 'agent_idle') return;
       e.preventDefault();
       e.stopPropagation();
-      applyModeToUi(ui, 'user_control');
-      window.__batonOverlayEvent?.('takeControl');
+    });
+
+    // Only left-button clicks on an already-focused window hand control to user.
+    shield.addEventListener('click', (e) => {
+      if (ui.mode !== 'agent_idle') return;
+      if (!e.isTrusted || e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      window.__batonOverlayEvent?.('takeControlPage');
     });
 
     btn.addEventListener('click', (e) => {
