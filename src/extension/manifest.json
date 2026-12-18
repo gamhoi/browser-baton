@@ -25,7 +25,6 @@
     "debugger",
     "tabs",
     "tabGroups",
-    "webNavigation",
     "storage",
     "alarms"
   ]

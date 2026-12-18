@@ -103,6 +103,10 @@ Or run directly from a local build (`node`):
 
 > **Options**: Pass `--direct` (or `BROWSER_BATON_DIRECT_STDIO=1`) to run single-process stdio without a shared daemon, set `BROWSER_BATON_PORT` to pin a specific port (e.g. `9334`), `BROWSER_BATON_HOME` to override the state directory, or `BROWSER_BATON_IDLE_MS` to tune idle shutdown timeout. The bridge binds strictly to `127.0.0.1` and enforces loopback `Host` + token auth on `/client` and `/shutdown`.
 
+## Privacy & Security
+
+All browser-to-MCP communication stays strictly on `127.0.0.1` loopback with token auth and Host validation. See [PRIVACY.md](./PRIVACY.md).
+
 ## License
 
 [MIT](./LICENSE)
