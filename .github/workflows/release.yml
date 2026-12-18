@@ -18,7 +18,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
       - run: npm ci
@@ -38,12 +37,8 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" "${ZIP_NAME}" --generate-notes
 
-      - name: Publish package to npm
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish package to npm (Trusted Publishing / OIDC)
         run: |
-          if [ -z "${NPM_TOKEN}" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish."
-            exit 0
-          fi
-          NODE_AUTH_TOKEN="${NPM_TOKEN}" npm publish --provenance --access public
+          npm install -g npm@latest
+          npm --version
+          npm publish --provenance --access public
