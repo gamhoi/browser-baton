@@ -32,8 +32,12 @@ declare global {
     shield: HTMLElement;
     cursor: HTMLElement;
     pill: HTMLElement;
+    logoIcon: HTMLElement;
+    dot: HTMLElement;
     statusLabel: HTMLElement;
     btn: HTMLButtonElement;
+    btnText: HTMLElement;
+    btnKbd: HTMLElement;
     border: HTMLElement;
     approvalCard: HTMLElement;
     approvalTitle: HTMLElement;
@@ -54,20 +58,32 @@ declare global {
     ui.shield.dataset.mode = mode;
 
     if (mode === 'user_control') {
-      ui.btn.textContent = 'Give Control Back';
+      ui.logoIcon.style.display = 'none';
+      ui.dot.style.display = 'inline-block';
+      ui.btnText.textContent = 'Give Control Back';
+      ui.btnKbd.style.display = 'none';
       ui.btn.dataset.kind = 'resume';
       ui.cursor.dataset.shown = 'false';
       ui.statusLabel.textContent = statusText || 'You are in control';
     } else if (mode === 'approval_required') {
-      ui.btn.textContent = 'Take Control';
+      ui.logoIcon.style.display = 'none';
+      ui.dot.style.display = 'inline-block';
+      ui.btnText.textContent = 'Take Control';
+      ui.btnKbd.style.display = 'inline-block';
       ui.btn.dataset.kind = 'take';
-      ui.statusLabel.textContent = statusText || 'Approval required';
+      ui.statusLabel.textContent = statusText || 'Waiting for your approval';
     } else if (mode === 'agent_acting') {
-      ui.btn.textContent = 'Take Control';
+      ui.logoIcon.style.display = 'none';
+      ui.dot.style.display = 'inline-block';
+      ui.btnText.textContent = 'Take Control';
+      ui.btnKbd.style.display = 'inline-block';
       ui.btn.dataset.kind = 'take';
       ui.statusLabel.textContent = statusText || 'Baton acting…';
     } else {
-      ui.btn.textContent = 'Take Control';
+      ui.logoIcon.style.display = 'inline-flex';
+      ui.dot.style.display = 'none';
+      ui.btnText.textContent = 'Take Control';
+      ui.btnKbd.style.display = 'inline-block';
       ui.btn.dataset.kind = 'take';
       ui.statusLabel.textContent =
         statusText || 'Baton controlling · click page to take over';
@@ -110,16 +126,16 @@ declare global {
         pointer-events: none;
         z-index: 2;
         box-sizing: border-box;
-        border: 3px solid rgba(59, 130, 246, 0.55);
-        box-shadow: inset 0 0 24px rgba(59, 130, 246, 0.22);
+        border: 3px solid rgba(59, 130, 246, 0.58);
+        box-shadow: inset 0 0 24px rgba(59, 130, 246, 0.2);
         transition: border-color 180ms ease, box-shadow 180ms ease;
       }
       .baton-border[data-active="true"] {
-        border-color: rgba(37, 99, 235, 0.9);
-        box-shadow: inset 0 0 36px rgba(37, 99, 235, 0.35);
+        border-color: rgba(37, 99, 235, 0.92);
+        box-shadow: inset 0 0 36px rgba(37, 99, 235, 0.34);
       }
       .baton-border[data-mode="user_control"] {
-        border-color: rgba(245, 158, 11, 0.72);
+        border-color: rgba(245, 158, 11, 0.76);
         box-shadow: inset 0 0 24px rgba(245, 158, 11, 0.22);
       }
       .baton-border[data-mode="approval_required"] {
@@ -129,16 +145,16 @@ declare global {
       .baton-approval-card {
         position: fixed;
         left: 50%;
-        bottom: 72px;
+        bottom: 74px;
         z-index: 5;
         transform: translateX(-50%);
         pointer-events: auto;
         display: none;
         flex-direction: column;
         gap: 8px;
-        min-width: 280px;
-        max-width: 420px;
-        padding: 14px 16px;
+        min-width: 290px;
+        max-width: 440px;
+        padding: 13px 16px;
         border-radius: 14px;
         background: rgba(15, 23, 42, 0.96);
         color: #f8fafc;
@@ -192,20 +208,54 @@ declare global {
         position: fixed;
         left: 0;
         top: 0;
-        width: 24px;
-        height: 24px;
         z-index: 3;
         pointer-events: none;
-        transform: translate3d(-100px, -100px, 0);
+        transform: translate3d(-120px, -120px, 0);
         transition: transform 45ms linear;
         opacity: 0;
-        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+        display: inline-flex;
+        align-items: flex-start;
       }
       .baton-cursor[data-shown="true"] {
         opacity: 1;
       }
-      .baton-cursor[data-pressed="true"] svg {
-        transform: scale(0.86);
+      .baton-cursor-ring {
+        position: absolute;
+        left: -6px;
+        top: -6px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        border: 2px solid #38bdf8;
+        opacity: 0;
+        transform: scale(0.5);
+        transition: transform 140ms ease-out, opacity 140ms ease-out;
+      }
+      .baton-cursor[data-pressed="true"] .baton-cursor-ring {
+        opacity: 0.9;
+        transform: scale(1.65);
+      }
+      .baton-cursor-arrow {
+        filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.35));
+        transition: transform 80ms ease;
+      }
+      .baton-cursor[data-pressed="true"] .baton-cursor-arrow {
+        transform: scale(0.88);
+      }
+      .baton-cursor-badge {
+        margin-left: -4px;
+        margin-top: 14px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: #2563eb;
+        color: #ffffff;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        line-height: 13px;
+        border: 1.5px solid #ffffff;
+        box-shadow: 0 3px 8px rgba(37, 99, 235, 0.45);
       }
       .baton-pill {
         position: fixed;
@@ -216,22 +266,33 @@ declare global {
         pointer-events: auto;
         display: flex;
         align-items: center;
-        gap: 10px;
-        padding: 8px 14px;
+        gap: 9px;
+        padding: 7px 10px 7px 12px;
         border-radius: 999px;
-        background: rgba(15, 23, 42, 0.92);
+        background: rgba(15, 23, 42, 0.94);
         color: #f8fafc;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        font-size: 13px;
+        font-size: 12.5px;
+        font-weight: 500;
         box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
         border: 1px solid rgba(148, 163, 184, 0.25);
         backdrop-filter: blur(8px);
+      }
+      .baton-logo {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
       }
       .baton-dot {
         width: 8px;
         height: 8px;
         border-radius: 50%;
         background: #38bdf8;
+        display: none;
+        flex-shrink: 0;
       }
       .baton-pill[data-active="true"] .baton-dot {
         background: #22c55e;
@@ -249,15 +310,30 @@ declare global {
         appearance: none;
         border: none;
         border-radius: 999px;
-        padding: 5px 12px;
+        padding: 5px 11px;
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
         background: #ef4444;
         color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
       }
       .baton-btn:hover {
         background: #dc2626;
+      }
+      .baton-kbd {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1;
+        padding: 2px 5px;
+        border-radius: 4px;
+        background: rgba(15, 23, 42, 0.28);
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-bottom-width: 2px;
+        color: #ffffff;
       }
       .baton-btn[data-kind="resume"] {
         background: #16a34a;
@@ -273,14 +349,74 @@ declare global {
     const border = document.createElement('div');
     border.className = 'baton-border';
 
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const svgEl = (
+      tag: string,
+      attrs: Record<string, string>,
+      children: SVGElement[] = [],
+    ): SVGElement => {
+      const el = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, v);
+      }
+      for (const child of children) {
+        el.appendChild(child);
+      }
+      return el;
+    };
+
     const cursor = document.createElement('div');
     cursor.className = 'baton-cursor';
-    cursor.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-      <path d="M4 3L19 11L12 13L9 20L4 3Z" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
-    </svg>`;
+    const cursorRing = document.createElement('span');
+    cursorRing.className = 'baton-cursor-ring';
+    const cursorArrow = svgEl(
+      'svg',
+      {
+        class: 'baton-cursor-arrow',
+        width: '22',
+        height: '22',
+        viewBox: '0 0 24 24',
+        fill: 'none',
+      },
+      [
+        svgEl('path', {
+          d: 'M4 3L19 11L12 13L9 20L4 3Z',
+          fill: '#2563EB',
+          stroke: '#FFFFFF',
+          'stroke-width': '1.8',
+          'stroke-linejoin': 'round',
+        }),
+      ],
+    );
+    const cursorBadge = document.createElement('span');
+    cursorBadge.className = 'baton-cursor-badge';
+    cursorBadge.textContent = 'AI';
+    cursor.append(cursorRing, cursorArrow, cursorBadge);
 
     const pill = document.createElement('div');
     pill.className = 'baton-pill';
+    const logoIcon = document.createElement('span');
+    logoIcon.className = 'baton-logo';
+    logoIcon.appendChild(
+      svgEl(
+        'svg',
+        {
+          viewBox: '0 0 128 128',
+          width: '16',
+          height: '16',
+          fill: 'none',
+        },
+        [
+          svgEl('g', { transform: 'rotate(-45 60 62)' }, [
+            svgEl('rect', { x: '16', y: '34', width: '24', height: '20', rx: '10', fill: '#38BDF8' }),
+            svgEl('rect', { x: '49', y: '34', width: '52', height: '20', rx: '10', fill: '#3B82F6' }),
+            svgEl('rect', { x: '16', y: '66', width: '52', height: '20', rx: '10', fill: '#3B82F6' }),
+            svgEl('rect', { x: '77', y: '66', width: '24', height: '20', rx: '10', fill: '#38BDF8' }),
+          ]),
+          svgEl('circle', { cx: '101', cy: '103', r: '10.5', fill: '#22C55E' }),
+        ],
+      ),
+    );
     const dot = document.createElement('span');
     dot.className = 'baton-dot';
     const statusLabel = document.createElement('span');
@@ -288,6 +424,11 @@ declare global {
     const btn = document.createElement('button');
     btn.className = 'baton-btn';
     btn.type = 'button';
+    const btnText = document.createElement('span');
+    const btnKbd = document.createElement('kbd');
+    btnKbd.className = 'baton-kbd';
+    btnKbd.textContent = 'Esc';
+    btn.append(btnText, btnKbd);
 
     const approvalCard = document.createElement('div');
     approvalCard.className = 'baton-approval-card';
@@ -310,7 +451,7 @@ declare global {
     approvalActions.append(denyBtn, approveBtn);
     approvalCard.append(approvalTitle, approvalDetail, approvalActions);
 
-    pill.append(dot, statusLabel, btn);
+    pill.append(logoIcon, dot, statusLabel, btn);
     shadow.append(style, shield, border, cursor, approvalCard, pill);
     document.documentElement.appendChild(host);
 
@@ -320,8 +461,12 @@ declare global {
       shield,
       cursor,
       pill,
+      logoIcon,
+      dot,
       statusLabel,
       btn,
+      btnText,
+      btnKbd,
       border,
       approvalCard,
       approvalTitle,
@@ -359,6 +504,28 @@ declare global {
       e.stopPropagation();
       window.__batonOverlayEvent?.('takeControlPage');
     });
+
+    // Physical Esc hotkey takes control cleanly when user is focused on the page.
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!mounted || !mounted.host.isConnected) return;
+        if (mounted.host.style.display === 'none') return;
+        if (!e.isTrusted || e.key !== 'Escape') return;
+        if (
+          mounted.mode !== 'agent_idle' &&
+          mounted.mode !== 'agent_acting' &&
+          mounted.mode !== 'approval_required'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        applyModeToUi(mounted, 'user_control');
+        window.__batonOverlayEvent?.('takeControl');
+      },
+      true,
+    );
 
     btn.addEventListener('click', (e) => {
       e.stopPropagation();

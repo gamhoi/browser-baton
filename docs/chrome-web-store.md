@@ -11,15 +11,13 @@ Ready-to-paste copy, permission justifications, visual requirements, and step-by
 2. **Store Icon (`128x128` PNG)**:
    - Already generated at `dist/extension/icons/icon128.png` (or replace `build.mjs` PNG generator if you want custom artwork).
 3. **Screenshots (Required: at least 1, up to 5)**:
-   - Dimensions: **`1280x800`** (recommended) or `640x400`, PNG or JPEG **with NO alpha channel** (24-bit RGB).
-   - Recommended shots:
-     1. Browser window showing a tab under control with the bottom pill (`Baton controlling · click page to take over` + **`Take Control`**) and blue border.
-     2. Toolbar popup open showing **`Browser Baton`** with green **`Connected`** badge and **`ON`** toolbar icon.
-   - Tip on macOS: If a Mac screenshot PNG has transparency (`RGBA`), convert it to opaque RGB before uploading:
-     ```bash
-     sips -s format jpeg -s formatOptions 95 screenshot.png --out screenshot-cws.jpg
-     ```
-4. **Small Promo Tile (`440x280` PNG/JPEG, no alpha)** *(Optional, recommended)*.
+   - Dimensions: **`1280x800`**, opaque 24-bit RGB JPEG (**no alpha channel**).
+   - Ready to upload from `assets/store/`:
+     1. `assets/store/store-1-hero.jpg` — Hero browser window with `Browser Baton` tab group, `ON` badge, blue screen-share border, `AI` virtual cursor, `Take Control [Esc]` pill, and Light Mode popup.
+     2. `assets/store/store-2-control-safety.jpg` — Human takeover states (`Agent Controlling` & `Human Control`), `AI` cursor callout, and Dark Mode popup with sensitive domain guard (`paypal.com, accounts.google.com, chase.com`).
+     3. `assets/store/store-3-setup-multiagent.jpg` — Two-step `npx -y browser-baton@latest` setup, multi-agent loopback bridge diagram (`Claude Code`, `Cursor`, `Antigravity`), and Light Mode Standby popup.
+4. **Small Promo Tile (`440x280` JPEG, no alpha)**:
+   - Ready to upload from `assets/store/store-promo-440x280.jpg`.
 
 ---
 
@@ -82,7 +80,7 @@ Bridges a local Model Context Protocol (MCP) server on 127.0.0.1 to user-authori
    ```
 4. **`storage`**
    ```text
-   Used strictly via chrome.storage.local to persist the user's custom local WebSocket bridge URL (defaulting to ws://127.0.0.1:9333).
+   Used strictly via chrome.storage.local to persist the user's custom local WebSocket bridge URL (defaulting to ws://127.0.0.1:9333) and optional sensitive-domain blocklist rules that prevent agent attach/navigation on matching domains.
    ```
 5. **`alarms`**
    ```text

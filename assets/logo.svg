@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="track-cyan" x1="18" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="track-blue" x1="18" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <!-- Parallel twin-track rotated -45 deg around center (60, 62) -->
+  <g transform="rotate(-45 60 62)">
+    <!-- Upper track: short cyan baton + longer royal-blue relay -->
+    <rect x="16" y="34" width="24" height="20" rx="10" fill="url(#track-cyan)"/>
+    <rect x="49" y="34" width="52" height="20" rx="10" fill="url(#track-blue)"/>
+    <!-- Lower track: longer royal-blue relay + short cyan baton -->
+    <rect x="16" y="66" width="52" height="20" rx="10" fill="url(#track-blue)"/>
+    <rect x="77" y="66" width="24" height="20" rx="10" fill="url(#track-cyan)"/>
+  </g>
+  <!-- Crisp emerald active dot at bottom-right -->
+  <circle cx="101" cy="103" r="10.5" fill="#22C55E"/>
+</svg>

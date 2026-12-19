@@ -1,3 +1,7 @@
+import {
+  matchBlockedDomain,
+  parseBlockedDomainRules,
+} from '../shared/domain-filter.js';
 import type {
   ExtensionToServerMessage,
   HostMethod,
@@ -10,6 +14,7 @@ import type {
 const DEFAULT_WS_URL = 'ws://127.0.0.1:9333';
 const DEFAULT_BRIDGE_PORTS = [9333, 9334, 9335] as const;
 const WS_URL_STORAGE_KEY = 'batonBridgeWsUrl';
+const BLOCKED_DOMAINS_STORAGE_KEY = 'batonBlockedDomains';
 const GROUP_TITLE = 'Browser Baton';
 const OVERLAY_WORLD_NAME = 'baton-overlay';
 
@@ -106,6 +111,23 @@ async function getBridgeUrl(): Promise<string> {
 function sendToServer(msg: ExtensionToServerMessage): void {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
+  }
+}
+
+async function getBlockedDomainsRaw(): Promise<string> {
+  const res = await chrome.storage.local.get(BLOCKED_DOMAINS_STORAGE_KEY);
+  const val = res[BLOCKED_DOMAINS_STORAGE_KEY];
+  return typeof val === 'string' ? val : '';
+}
+
+async function assertUrlAllowed(url: string): Promise<void> {
+  const raw = await getBlockedDomainsRaw();
+  const rules = parseBlockedDomainRules(raw);
+  const matched = matchBlockedDomain(url, rules);
+  if (matched) {
+    throw new Error(
+      `Blocked by Browser Baton sensitive domain rule ("${matched}"). Remove it in the extension Settings if you want agent access.`,
+    );
   }
 }
 
@@ -217,6 +239,10 @@ async function evalOverlay(tabId: number, expression: string): Promise<void> {
 
 async function attachTab(tabId: number): Promise<void> {
   if (attachedTabs.has(tabId)) return;
+  const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+  if (currentTab?.url) {
+    await assertUrlAllowed(currentTab.url);
+  }
   const target = { tabId };
   await chrome.debugger.attach(target, '1.3');
   attachedTabs.add(tabId);
@@ -294,6 +320,7 @@ async function handleHostCall(
       return listTabsInfo();
     case 'tabs.create': {
       const url = typeof params.url === 'string' ? params.url : 'about:blank';
+      await assertUrlAllowed(url);
       const active = params.active !== false;
       const created = await chrome.tabs.create({ url, active });
       if (created.id == null) throw new Error('Failed to create tab');
@@ -441,6 +468,9 @@ async function handleServerMessage(raw: string): Promise<void> {
       PASS_THROUGH_INPUT_METHODS.has(msg.method) &&
       (inputBracketDepth.get(msg.tabId) ?? 0) > 0;
     try {
+      if (msg.method === 'Page.navigate' && typeof msg.params?.url === 'string') {
+        await assertUrlAllowed(msg.params.url);
+      }
       if (!attachedTabs.has(msg.tabId)) {
         await attachTab(msg.tabId);
       }
@@ -843,15 +873,52 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'popup.getState') {
     void (async () => {
-      const wsUrl = await getBridgeUrl();
-      const tabs = await listTabsInfo();
+      const [wsUrl, blockedDomains, tabs] = await Promise.all([
+        getBridgeUrl(),
+        getBlockedDomainsRaw(),
+        listTabsInfo(),
+      ]);
       const connected = Boolean(ws && ws.readyState === WebSocket.OPEN);
+      let connectedPort: number | undefined;
+      if (connected && ws?.url) {
+        try {
+          const parsed = new URL(ws.url);
+          const portNum = Number(parsed.port);
+          if (Number.isFinite(portNum) && portNum > 0) connectedPort = portNum;
+        } catch {
+          // ignore
+        }
+      }
+      const blockedRuleCount = parseBlockedDomainRules(blockedDomains).length;
       updateBadge(connected);
       sendResponse({
         connected,
         wsUrl,
-        attachedTabs: tabs.filter((t) => t.attached),
+        connectedPort,
+        blockedDomains,
+        blockedRuleCount,
+        attachedTabs: tabs
+          .filter((t) => t.attached)
+          .map((t) => ({
+            ...t,
+            controlMode: tabControlMode.get(t.tabId) ?? 'agent',
+          })),
       });
+    })();
+    return true;
+  }
+  if (msg?.type === 'popup.setBlockedDomains') {
+    void (async () => {
+      const raw = typeof msg.blockedDomains === 'string' ? msg.blockedDomains : '';
+      await chrome.storage.local.set({ [BLOCKED_DOMAINS_STORAGE_KEY]: raw });
+      const rules = parseBlockedDomainRules(raw);
+      for (const tabId of [...attachedTabs]) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (tab?.url && matchBlockedDomain(tab.url, rules)) {
+          await detachTab(tabId);
+        }
+      }
+      sendResponse({ ok: true, count: rules.length });
     })();
     return true;
   }

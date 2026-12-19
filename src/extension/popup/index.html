@@ -4,126 +4,486 @@
     <meta charset="UTF-8" />
     <title>Browser Baton</title>
     <style>
-      body {
-        width: 320px;
-        margin: 0;
-        padding: 14px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        background: #0f172a;
-        color: #f8fafc;
-        font-size: 13px;
+      :root {
+        --bg: #ffffff;
+        --surface: #f8fafc;
+        --surface-hover: #f1f5f9;
+        --border: #e5e7eb;
+        --text: #0f172a;
+        --muted: #64748b;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --accent-soft: #eff6ff;
+        --user-soft: rgba(245, 158, 11, 0.14);
+        --user-text: #d97706;
+        --success: #16a34a;
+        --danger-bg: #dc2626;
+        --danger-hover: #b91c1c;
+        --danger-text: #ffffff;
+        --danger-border: rgba(185, 28, 28, 0.35);
+        --input-bg: #ffffff;
       }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --surface: #1e293b;
+          --surface-hover: #283548;
+          --border: #263348;
+          --text: #f8fafc;
+          --muted: #94a3b8;
+          --accent: #3b82f6;
+          --accent-hover: #2563eb;
+          --accent-soft: rgba(59, 130, 246, 0.18);
+          --user-soft: rgba(245, 158, 11, 0.18);
+          --user-text: #fbbf24;
+          --success: #22c55e;
+          --danger-bg: #ef4444;
+          --danger-hover: #dc2626;
+          --danger-text: #ffffff;
+          --danger-border: rgba(255, 255, 255, 0.14);
+          --input-bg: #0b1220;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 320px;
+        max-height: 520px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        font-size: 13px;
+        display: flex;
+        flex-direction: column;
+      }
+
       .header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        margin-bottom: 12px;
+        padding: 12px 14px 10px;
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
       }
-      .title {
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
         font-weight: 700;
         font-size: 14px;
+        letter-spacing: -0.01em;
       }
-      .badge {
-        padding: 2px 8px;
-        border-radius: 999px;
-        font-size: 11px;
-        font-weight: 600;
-        background: #334155;
-        color: #cbd5e1;
+
+      .icon-btn {
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
       }
-      .badge.connected {
-        background: rgba(34, 197, 94, 0.2);
-        color: #4ade80;
+
+      .icon-btn:hover,
+      .icon-btn[aria-expanded="true"] {
+        background: var(--surface);
+        border-color: var(--border);
+        color: var(--text);
       }
-      .badge.standby {
-        background: rgba(100, 116, 139, 0.25);
-        color: #94a3b8;
+
+      .content {
+        padding: 12px 14px;
+        overflow-y: auto;
+        flex: 1 1 auto;
+        min-height: 0;
       }
-      button.connect {
-        width: 100%;
-        background: #16a34a;
+
+      .status-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
         margin-bottom: 10px;
       }
-      button.connect:hover {
-        background: #15803d;
+
+      .status-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        font-size: 12.5px;
+        min-width: 0;
       }
-      label {
+
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #94a3b8;
+        flex-shrink: 0;
+      }
+
+      .status-dot.connected {
+        background: var(--success);
+        box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2);
+      }
+
+      .pills-right {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .pill {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--muted);
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+      }
+
+      .pill.shield {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: transparent;
+      }
+
+      .drawer {
+        display: none;
+        padding: 10px 11px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        margin-bottom: 10px;
+      }
+
+      .drawer.open {
         display: block;
-        font-size: 11px;
-        color: #94a3b8;
-        margin-bottom: 4px;
       }
+
+      .field-group + .field-group {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border);
+      }
+
+      .field-label {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        margin-bottom: 5px;
+      }
+
+      .saved-hint {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--success);
+        opacity: 0;
+        transition: opacity 150ms ease;
+      }
+
+      .saved-hint.visible {
+        opacity: 1;
+      }
+
       .row {
         display: flex;
         gap: 6px;
-        margin-bottom: 12px;
+        align-items: stretch;
       }
-      input {
+
+      input[type="text"],
+      textarea {
         flex: 1;
+        width: 100%;
         padding: 6px 8px;
-        border-radius: 6px;
-        border: 1px solid #334155;
-        background: #1e293b;
-        color: #f8fafc;
-        font-size: 12px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--text);
+        font-size: 11.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        outline: none;
       }
+
+      input[type="text"]:focus,
+      textarea:focus {
+        border-color: var(--accent);
+      }
+
+      textarea {
+        resize: vertical;
+        min-height: 46px;
+        line-height: 1.4;
+      }
+
+      .field-help {
+        font-size: 10.5px;
+        color: var(--muted);
+        margin-top: 4px;
+        line-height: 1.35;
+      }
+
       button {
+        appearance: none;
         border: none;
-        border-radius: 6px;
-        padding: 6px 10px;
+        border-radius: 8px;
+        padding: 6px 11px;
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
-        background: #2563eb;
+        font-family: inherit;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        color: #ffffff;
+        flex-shrink: 0;
+      }
+
+      .btn-primary:hover {
+        background: var(--accent-hover);
+      }
+
+      .btn-connect {
+        width: 100%;
+        padding: 8px 12px;
+        margin-bottom: 10px;
+        background: var(--accent);
         color: #ffffff;
       }
-      button.danger {
-        width: 100%;
-        background: #ef4444;
-        margin-top: 8px;
+
+      .btn-connect:hover {
+        background: var(--accent-hover);
       }
-      ul {
-        list-style: none;
-        padding: 0;
-        margin: 6px 0 0;
-        max-height: 140px;
-        overflow-y: auto;
+
+      .helper-card {
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px dashed var(--border);
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--muted);
+        margin-bottom: 10px;
       }
-      li {
-        padding: 6px 8px;
-        border-radius: 6px;
-        background: #1e293b;
-        margin-bottom: 4px;
+
+      .helper-card strong {
+        color: var(--text);
+        font-weight: 600;
+      }
+
+      .list-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
         font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        margin-bottom: 6px;
+      }
+
+      ul.tab-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      li.tab-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+
+      .tab-meta {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .tab-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
+
+      .tab-url {
+        font-size: 10.5px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .tab-tag {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        flex-shrink: 0;
+      }
+
+      .tab-tag.user {
+        background: var(--user-soft);
+        color: var(--user-text);
+      }
+
       .empty {
-        color: #64748b;
-        font-size: 12px;
+        padding: 12px 10px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 11.5px;
+        text-align: center;
+      }
+
+      .sticky-footer {
+        padding: 10px 14px 12px;
+        border-top: 1px solid var(--border);
+        background: var(--bg);
+        flex-shrink: 0;
+      }
+
+      .btn-stop {
+        width: 100%;
+        padding: 9px 12px;
+        border-radius: 9px;
+        background: var(--danger-bg);
+        color: var(--danger-text);
+        border: 1px solid var(--danger-border);
+        font-size: 12.5px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        box-shadow: 0 2px 8px rgba(220, 38, 38, 0.25);
+        transition: background 120ms ease, opacity 120ms ease;
+      }
+
+      .btn-stop:hover:not(:disabled) {
+        background: var(--danger-hover);
+      }
+
+      .btn-stop:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+        box-shadow: none;
       }
     </style>
   </head>
   <body>
-    <div class="header">
-      <div class="title">Browser Baton</div>
-      <span id="statusBadge" class="badge">Standby</span>
-    </div>
+    <header class="header">
+      <div class="brand">
+        <img src="../icons/logo.svg" width="20" height="20" alt="" />
+        <span>Browser Baton</span>
+      </div>
+      <button id="settingsBtn" class="icon-btn" type="button" aria-expanded="false" title="Bridge &amp; Privacy Settings">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+    </header>
 
-    <button id="connectBtn" class="connect" style="display: none;">Connect to MCP Bridge</button>
+    <main class="content">
+      <div class="status-card">
+        <div class="status-left">
+          <span id="statusDot" class="status-dot"></span>
+          <span id="statusText">Standby · Waiting for MCP</span>
+        </div>
+        <div class="pills-right">
+          <span id="shieldPill" class="pill shield" style="display: none;"></span>
+          <span id="portPill" class="pill">Auto</span>
+        </div>
+      </div>
 
-    <label for="wsUrl">MCP Bridge WebSocket URL</label>
-    <div class="row">
-      <input id="wsUrl" type="text" value="ws://127.0.0.1:9333" />
-      <button id="saveBtn">Save</button>
-    </div>
+      <div id="settingsDrawer" class="drawer">
+        <div class="field-group">
+          <label class="field-label" for="wsUrl">
+            <span>Local Bridge WebSocket URL</span>
+            <span id="wsSavedHint" class="saved-hint">Saved</span>
+          </label>
+          <div class="row">
+            <input id="wsUrl" type="text" value="ws://127.0.0.1:9333" />
+            <button id="saveBtn" class="btn-primary" type="button">Save</button>
+          </div>
+        </div>
 
-    <label>Attached Tabs</label>
-    <ul id="tabList"></ul>
-    <div id="emptyTabs" class="empty">No active controlled tabs.</div>
+        <div class="field-group">
+          <label class="field-label" for="blockedDomains">
+            <span>Ignore sensitive domains</span>
+            <span id="domainsSavedHint" class="saved-hint">Saved</span>
+          </label>
+          <textarea id="blockedDomains" placeholder="paypal.com, accounts.google.com, chase.com"></textarea>
+          <div class="row" style="margin-top: 6px; justify-content: space-between; align-items: center;">
+            <span class="field-help" style="margin: 0;">Agent attach &amp; navigation blocked on matches.</span>
+            <button id="saveDomainsBtn" class="btn-primary" type="button">Apply</button>
+          </div>
+        </div>
+      </div>
 
-    <button id="detachAllBtn" class="danger">Detach All (Emergency Stop)</button>
+      <div id="standbyHint" class="helper-card">
+        Start <strong>Claude Code</strong>, <strong>Cursor</strong>, or <strong>Antigravity</strong> with <code>browser-baton</code> — connects automatically over <code>127.0.0.1</code>.
+      </div>
+
+      <button id="connectBtn" class="btn-connect" type="button" style="display: none;">Connect Now</button>
+
+      <div class="list-head">
+        <span id="tabsHeading">Controlled Tabs (0)</span>
+        <span>Live CDP</span>
+      </div>
+      <ul id="tabList" class="tab-list"></ul>
+      <div id="emptyTabs" class="empty">No active controlled tabs.</div>
+    </main>
+
+    <footer id="stickyFooter" class="sticky-footer">
+      <button id="detachAllBtn" class="btn-stop" type="button">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+          <rect x="6" y="6" width="12" height="12" rx="2"></rect>
+        </svg>
+        <span>Detach All (Emergency Stop)</span>
+      </button>
+    </footer>
+
     <script type="module" src="./popup.js"></script>
   </body>
 </html>
