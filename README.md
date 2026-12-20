@@ -10,7 +10,8 @@
     <a href="https://www.npmjs.com/package/browser-baton"><img src="https://img.shields.io/npm/v/browser-baton?color=2563eb&logo=npm" alt="npm version" /></a>
     <a href="https://github.com/gamhoi/browser-baton/releases/latest"><img src="https://img.shields.io/github/v/release/gamhoi/browser-baton?color=0ea5e9&logo=github" alt="GitHub Release" /></a>
     <a href="https://github.com/gamhoi/browser-baton/actions/workflows/ci.yml"><img src="https://github.com/gamhoi/browser-baton/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
-    <a href="#1-install-the-browser-extension"><img src="https://img.shields.io/badge/Chrome_Web_Store-Pending_Review-f59e0b?logo=googlechrome&logoColor=white" alt="Chrome Web Store: Pending Review" /></a>
+    <a href="https://chromewebstore.google.com/detail/browser-baton/nfhmnncheaifocfhifbophlhaaeggmgk"><img src="https://img.shields.io/badge/Chrome_Web_Store-Install-22c55e?logo=googlechrome&logoColor=white" alt="Install on Chrome Web Store" /></a>
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browser-baton/ollhkkipebihfgamlagkdabdegddcjlh"><img src="https://img.shields.io/badge/Edge_Add--ons-Install-0ea5e9?logo=microsoftedge&logoColor=white" alt="Install on Microsoft Edge Add-ons" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e" alt="MIT License" /></a>
   </p>
 </div>
@@ -80,7 +81,8 @@ flowchart TB
 
 Works in **Google Chrome**, **Microsoft Edge**, or **Brave**:
 
-- **Chrome Web Store**: Currently **Pending Review** *(direct one-click install link will be added here once approved)*.
+- **Chrome Web Store**: [Install Browser Baton for Chrome / Brave](https://chromewebstore.google.com/detail/browser-baton/nfhmnncheaifocfhifbophlhaaeggmgk)
+- **Microsoft Edge Add-ons**: [Install Browser Baton for Edge](https://microsoftedge.microsoft.com/addons/detail/browser-baton/ollhkkipebihfgamlagkdabdegddcjlh)
 - **Manual Install (GitHub Releases)**:
   1. Download and unzip the latest `browser-baton-extension-*.zip` from [GitHub Releases](https://github.com/gamhoi/browser-baton/releases/latest).
   2. Open `chrome://extensions` (or `edge://extensions`).
