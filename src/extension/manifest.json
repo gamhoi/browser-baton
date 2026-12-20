@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Browser Baton",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "CDP-based browser control bridge with instant human takeover overlay and multi-agent MCP support.",
   "minimum_chrome_version": "120",
   "icons": {

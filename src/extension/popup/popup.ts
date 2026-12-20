@@ -5,8 +5,11 @@ interface AttachedTabState {
   controlMode?: 'agent' | 'user';
 }
 
+type ConnectionStatus = 'connected' | 'standby' | 'occupied' | 'disconnected';
+
 interface PopupState {
   connected: boolean;
+  connectionStatus?: ConnectionStatus;
   wsUrl: string;
   connectedPort?: number;
   blockedDomains?: string;
@@ -22,6 +25,7 @@ const portPill = document.getElementById('portPill') as HTMLSpanElement;
 const shieldPill = document.getElementById('shieldPill') as HTMLSpanElement;
 const standbyHint = document.getElementById('standbyHint') as HTMLDivElement;
 const connectBtn = document.getElementById('connectBtn') as HTMLButtonElement;
+const disconnectBtn = document.getElementById('disconnectBtn') as HTMLButtonElement;
 const wsUrlInput = document.getElementById('wsUrl') as HTMLInputElement;
 const saveBtn = document.getElementById('saveBtn') as HTMLButtonElement;
 const wsSavedHint = document.getElementById('wsSavedHint') as HTMLSpanElement;
@@ -54,12 +58,22 @@ async function refresh(): Promise<void> {
     type: 'popup.getState',
   })) as PopupState;
 
-  statusDot.classList.toggle('connected', state.connected);
-  statusText.textContent = state.connected
-    ? 'Connected to MCP'
-    : 'Standby · Waiting for MCP';
+  const status: ConnectionStatus =
+    state.connectionStatus ?? (state.connected ? 'connected' : 'standby');
+
+  statusDot.classList.toggle('connected', status === 'connected');
+  statusDot.classList.toggle('occupied', status === 'occupied');
+  if (status === 'connected') {
+    statusText.textContent = 'Connected to MCP';
+  } else if (status === 'occupied') {
+    statusText.textContent = 'Occupied · Another browser active';
+  } else if (status === 'disconnected') {
+    statusText.textContent = 'Disconnected · Paused';
+  } else {
+    statusText.textContent = 'Standby · Waiting for MCP';
+  }
   portPill.textContent =
-    state.connected && state.connectedPort
+    status === 'connected' && state.connectedPort
       ? `Port ${state.connectedPort}`
       : 'Auto';
 
@@ -72,9 +86,25 @@ async function refresh(): Promise<void> {
     shieldPill.style.display = 'none';
   }
 
-  standbyHint.style.display = state.connected ? 'none' : 'block';
-  connectBtn.style.display = state.connected ? 'none' : 'block';
-  stickyFooter.style.display = state.connected ? 'block' : 'none';
+  if (status === 'occupied') {
+    standbyHint.textContent =
+      'Another browser is currently connected to Browser Baton. Click Disconnect there first, then click Connect Now here.';
+    standbyHint.style.display = 'block';
+  } else if (status === 'disconnected') {
+    standbyHint.textContent =
+      'Bridge connection is paused. Click Connect Now to reconnect.';
+    standbyHint.style.display = 'block';
+  } else if (status === 'standby') {
+    standbyHint.textContent =
+      'Start Claude Code, Cursor, or Antigravity with browser-baton — connects automatically over 127.0.0.1.';
+    standbyHint.style.display = 'block';
+  } else {
+    standbyHint.style.display = 'none';
+  }
+
+  connectBtn.style.display = status === 'connected' ? 'none' : 'block';
+  disconnectBtn.style.display = status === 'connected' ? 'block' : 'none';
+  stickyFooter.style.display = status === 'connected' ? 'block' : 'none';
 
   if (document.activeElement !== wsUrlInput) {
     wsUrlInput.value = state.wsUrl;
@@ -132,7 +162,12 @@ settingsBtn.addEventListener('click', () => {
 
 connectBtn.addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: 'popup.connect' });
-  setTimeout(() => void refresh(), 350);
+  setTimeout(() => void refresh(), 250);
+});
+
+disconnectBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'popup.disconnect' });
+  await refresh();
 });
 
 saveBtn.addEventListener('click', async () => {

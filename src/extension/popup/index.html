@@ -145,6 +145,24 @@
         box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2);
       }
 
+      .status-dot.occupied {
+        background: #f59e0b;
+        box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+      }
+
+      .btn-secondary {
+        width: 100%;
+        padding: 7px 12px;
+        margin-bottom: 10px;
+        background: var(--surface);
+        color: var(--text);
+        border: 1px solid var(--border);
+      }
+
+      .btn-secondary:hover {
+        background: var(--surface-hover);
+      }
+
       .pills-right {
         display: flex;
         align-items: center;
@@ -466,6 +484,7 @@
       </div>
 
       <button id="connectBtn" class="btn-connect" type="button" style="display: none;">Connect Now</button>
+      <button id="disconnectBtn" class="btn-secondary" type="button" style="display: none;">Disconnect</button>
 
       <div class="list-head">
         <span id="tabsHeading">Controlled Tabs (0)</span>

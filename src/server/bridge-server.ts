@@ -52,6 +52,7 @@ export class ExtensionBridgeServer implements CdpTransport {
   private clientWss: WebSocketServer | null = null;
   private boundPort: number | null = null;
   private activeSocket: WebSocket | null = null;
+  private activeInstanceId: string | null = null;
   private extensionVersion: string | null = null;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly eventListeners = new Set<CdpEventListener>();
@@ -120,6 +121,7 @@ export class ExtensionBridgeServer implements CdpTransport {
           pid: process.pid,
           port: this.getActualPort(),
           extensionConnected: this.isConnected(),
+          extensionInstanceId: this.activeInstanceId,
         }),
       );
       return;
@@ -154,8 +156,10 @@ export class ExtensionBridgeServer implements CdpTransport {
       const extWss = new WebSocketServer({ noServer: true });
       const clientWss = new WebSocketServer({ noServer: true });
 
-      extWss.on('connection', (socket) => {
-        this.handleConnection(socket);
+      extWss.on('connection', (socket, req) => {
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const instanceId = reqUrl.searchParams.get('instanceId') || null;
+        this.handleConnection(socket, instanceId);
       });
 
       clientWss.on('connection', (socket) => {
@@ -238,15 +242,30 @@ export class ExtensionBridgeServer implements CdpTransport {
     });
   }
 
-  private handleConnection(socket: WebSocket): void {
-    if (this.activeSocket && this.activeSocket !== socket) {
-      try {
-        this.activeSocket.close(1000, 'Replaced by newer extension connection');
-      } catch {
-        // ignore
+  private handleConnection(socket: WebSocket, instanceId: string | null): void {
+    if (
+      this.activeSocket &&
+      this.activeSocket !== socket &&
+      this.activeSocket.readyState === WebSocket.OPEN
+    ) {
+      if (instanceId && this.activeInstanceId && instanceId === this.activeInstanceId) {
+        try {
+          this.activeSocket.close(1000, 'Replaced by same extension instance');
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          socket.close(4009, 'Bridge is already connected to another browser');
+        } catch {
+          // ignore
+        }
+        console.error('[bridge] Rejected second extension connection (occupied by another browser).');
+        return;
       }
     }
     this.activeSocket = socket;
+    this.activeInstanceId = instanceId;
     console.error('[bridge] Chrome extension connected.');
 
     socket.on('message', (raw) => {
@@ -257,6 +276,7 @@ export class ExtensionBridgeServer implements CdpTransport {
     socket.on('close', () => {
       if (this.activeSocket === socket) {
         this.activeSocket = null;
+        this.activeInstanceId = null;
         this.extensionVersion = null;
         this.rejectAllPending('Chrome extension disconnected.');
         console.error('[bridge] Chrome extension disconnected.');

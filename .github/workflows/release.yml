@@ -28,7 +28,7 @@ jobs:
       - name: Package browser extension zip
         run: |
           ZIP_NAME="browser-baton-extension-${GITHUB_REF_NAME}.zip"
-          (cd dist/extension && zip -r "../../${ZIP_NAME}" .)
+          (cd dist/extension && zip -r "../../${ZIP_NAME}" . -x "*.map")
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
 
       - name: Create GitHub Release
@@ -42,3 +42,21 @@ jobs:
           npm install -g npm@latest
           npm --version
           npm publish --provenance --access public
+
+      - name: Publish to Chrome Web Store
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_ITEM_ID: ${{ secrets.CWS_ITEM_ID }}
+        run: node scripts/publish-stores.mjs "${ZIP_NAME}" --target chrome
+
+      - name: Publish to Microsoft Edge Add-ons
+        env:
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+        run: |
+          node scripts/publish-stores.mjs "${ZIP_NAME}" --target edge \
+            --notes "Automated release ${GITHUB_REF_NAME}. Local MCP bridge over 127.0.0.1 loopback (npx -y browser-baton@latest)."

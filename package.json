@@ -1,6 +1,6 @@
 {
   "name": "browser-baton",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "license": "MIT",
   "description": "Cross-platform browser-control MCP Server and Chromium MV3 Extension with AXTree refs, human-in-the-loop takeover, and multi-agent shared daemon.",
   "keywords": [

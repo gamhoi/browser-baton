@@ -233,3 +233,74 @@ test('Shared daemon persists buildHash and exits cleanly when idle timeout elaps
     await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('Bridge rejects a second browser with 4009 without kicking the first, allows same instanceId replacement, and accepts second after disconnect', async () => {
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'baton-daemon-lock-test-'));
+  const daemon = await startDaemon({
+    ports: [0],
+    homeDir,
+    idleTimeoutMs: 60_000,
+    exitOnIdle: false,
+  });
+
+  const openExt = (instanceId: string) =>
+    new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${daemon.port}/extension?instanceId=${encodeURIComponent(instanceId)}`,
+        { headers: { Origin: 'chrome-extension://abcdefghijklmnop' } },
+      );
+      ws.once('open', () => resolve(ws));
+      ws.once('error', reject);
+    });
+
+  const waitClose = (ws: WebSocket) =>
+    new Promise<{ code: number; reason: string }>((resolve) => {
+      ws.once('close', (code, reason) =>
+        resolve({ code, reason: reason.toString('utf8') }),
+      );
+    });
+
+  try {
+    const extA = await openExt('browser-a');
+    const healthA = JSON.parse((await httpRequest(daemon.port, '/health')).body) as {
+      extensionConnected: boolean;
+      extensionInstanceId: string | null;
+    };
+    assert.equal(healthA.extensionConnected, true);
+    assert.equal(healthA.extensionInstanceId, 'browser-a');
+
+    // Second browser must be rejected with 4009 while extA stays open
+    const extB = new WebSocket(
+      `ws://127.0.0.1:${daemon.port}/extension?instanceId=browser-b`,
+      { headers: { Origin: 'chrome-extension://zyxwvutsrqponmlk' } },
+    );
+    const closeB = await waitClose(extB);
+    assert.equal(closeB.code, 4009);
+    assert.equal(extA.readyState, WebSocket.OPEN);
+
+    // Same instanceId replaces its own old socket cleanly
+    const extAClosePromise = waitClose(extA);
+    const extA2 = await openExt('browser-a');
+    const closeA = await extAClosePromise;
+    assert.equal(closeA.code, 1000);
+    assert.equal(extA2.readyState, WebSocket.OPEN);
+
+    // After first browser disconnects, second browser can connect cleanly
+    const extA2ClosePromise = waitClose(extA2);
+    extA2.close(1000, 'User disconnected');
+    await extA2ClosePromise;
+    await new Promise((r) => setTimeout(r, 50));
+
+    const extB2 = await openExt('browser-b');
+    const healthB = JSON.parse((await httpRequest(daemon.port, '/health')).body) as {
+      extensionConnected: boolean;
+      extensionInstanceId: string | null;
+    };
+    assert.equal(healthB.extensionConnected, true);
+    assert.equal(healthB.extensionInstanceId, 'browser-b');
+    extB2.close();
+  } finally {
+    await daemon.close().catch(() => {});
+    await fs.rm(homeDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

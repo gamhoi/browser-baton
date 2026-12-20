@@ -15,10 +15,15 @@ const DEFAULT_WS_URL = 'ws://127.0.0.1:9333';
 const DEFAULT_BRIDGE_PORTS = [9333, 9334, 9335] as const;
 const WS_URL_STORAGE_KEY = 'batonBridgeWsUrl';
 const BLOCKED_DOMAINS_STORAGE_KEY = 'batonBlockedDomains';
+const INSTANCE_ID_STORAGE_KEY = 'batonInstanceId';
 const GROUP_TITLE = 'Browser Baton';
 const OVERLAY_WORLD_NAME = 'baton-overlay';
 
+type ConnectionStatus = 'connected' | 'standby' | 'occupied' | 'disconnected';
+
 let ws: WebSocket | null = null;
+let connectionStatus: ConnectionStatus = 'standby';
+let instanceIdCache: string | null = null;
 let connectInFlight: Promise<void> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -563,18 +568,48 @@ function wsUrlToExtensionWsUrl(wsUrl: string): string {
   }
 }
 
-async function probeHealth(wsUrl: string): Promise<boolean> {
+async function getInstanceId(): Promise<string> {
+  if (instanceIdCache) return instanceIdCache;
+  const res = await chrome.storage.local.get(INSTANCE_ID_STORAGE_KEY);
+  const existing = res[INSTANCE_ID_STORAGE_KEY];
+  if (typeof existing === 'string' && existing.length > 0) {
+    instanceIdCache = existing;
+    return existing;
+  }
+  const generated = crypto.randomUUID();
+  instanceIdCache = generated;
+  await chrome.storage.local.set({ [INSTANCE_ID_STORAGE_KEY]: generated });
+  return generated;
+}
+
+type ProbeResult = 'available' | 'occupied' | 'offline';
+
+async function probeHealth(wsUrl: string, myInstanceId: string): Promise<ProbeResult> {
   const healthUrl = wsUrlToHealthUrl(wsUrl);
-  if (!healthUrl) return false;
+  if (!healthUrl) return 'offline';
   try {
     const resp = await fetch(healthUrl, {
       signal: AbortSignal.timeout(1500),
     });
-    if (!resp.ok) return false;
-    const data = (await resp.json()) as { ok?: boolean; service?: string };
-    return Boolean(data?.ok && data?.service === 'browser-baton');
+    if (!resp.ok) return 'offline';
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      service?: string;
+      extensionConnected?: boolean;
+      extensionInstanceId?: string | null;
+    };
+    if (!data?.ok || data?.service !== 'browser-baton') {
+      return 'offline';
+    }
+    if (
+      data.extensionConnected &&
+      (!data.extensionInstanceId || data.extensionInstanceId !== myInstanceId)
+    ) {
+      return 'occupied';
+    }
+    return 'available';
   } catch {
-    return false;
+    return 'offline';
   }
 }
 
@@ -604,39 +639,70 @@ function scheduleReconnect(): void {
   reconnectDelayMs = Math.min(10_000, Math.round(reconnectDelayMs * 1.5));
 }
 
-async function connectBridge(): Promise<void> {
+async function connectBridge(options?: { manual?: boolean }): Promise<void> {
   if (ws && ws.readyState === WebSocket.OPEN) {
+    connectionStatus = 'connected';
     updateBadge(true);
     return;
   }
   if (ws && ws.readyState === WebSocket.CONNECTING) {
     return;
   }
+  if (
+    !options?.manual &&
+    (connectionStatus === 'occupied' || connectionStatus === 'disconnected')
+  ) {
+    return;
+  }
+  if (options?.manual) {
+    connectionStatus = 'standby';
+    reconnectDelayMs = 2000;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
   if (connectInFlight) {
     return connectInFlight;
   }
 
   connectInFlight = (async () => {
+    const myInstanceId = await getInstanceId();
     const candidates = await getCandidateBridgeUrls();
     let matchedUrl: string | null = null;
+    let sawOccupied = false;
     for (const candidate of candidates) {
-      if (await probeHealth(candidate)) {
+      const probe = await probeHealth(candidate, myInstanceId);
+      if (probe === 'available') {
         matchedUrl = candidate;
         break;
       }
+      if (probe === 'occupied') {
+        sawOccupied = true;
+      }
     }
 
-    // No running daemon found via HTTP /health -> schedule backoff without calling new WebSocket()
-    // so Chrome DevTools Errors stays clean of ERR_CONNECTION_REFUSED spam.
     if (!matchedUrl) {
+      if (sawOccupied) {
+        connectionStatus = 'occupied';
+        updateBadge(false);
+        return;
+      }
+      // No running daemon found via HTTP /health -> schedule backoff without calling new WebSocket()
+      // so Chrome DevTools Errors stays clean of ERR_CONNECTION_REFUSED spam.
+      connectionStatus = 'standby';
       updateBadge(false);
       scheduleReconnect();
       return;
     }
 
+    const wsWithId = new URL(matchedUrl);
+    wsWithId.searchParams.set('instanceId', myInstanceId);
+
     try {
-      ws = new WebSocket(matchedUrl);
+      ws = new WebSocket(wsWithId.toString());
     } catch {
+      connectionStatus = 'standby';
       updateBadge(false);
       scheduleReconnect();
       return;
@@ -646,6 +712,7 @@ async function connectBridge(): Promise<void> {
 
     socket.addEventListener('open', async () => {
       reconnectDelayMs = 2000;
+      connectionStatus = 'connected';
       updateBadge(true);
       const tabs = await listTabsInfo();
       sendToServer({
@@ -667,12 +734,22 @@ async function connectBridge(): Promise<void> {
       }
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (ev) => {
       if (ws === socket) ws = null;
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
       }
+      if (ev.code === 4009) {
+        connectionStatus = 'occupied';
+        updateBadge(false);
+        return;
+      }
+      if (connectionStatus === 'disconnected') {
+        updateBadge(false);
+        return;
+      }
+      connectionStatus = 'standby';
       updateBadge(false);
       scheduleReconnect();
     });
@@ -879,6 +956,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         listTabsInfo(),
       ]);
       const connected = Boolean(ws && ws.readyState === WebSocket.OPEN);
+      if (connected) {
+        connectionStatus = 'connected';
+      }
       let connectedPort: number | undefined;
       if (connected && ws?.url) {
         try {
@@ -893,6 +973,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       updateBadge(connected);
       sendResponse({
         connected,
+        connectionStatus,
         wsUrl,
         connectedPort,
         blockedDomains,
@@ -924,27 +1005,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'popup.connect') {
     void (async () => {
-      reconnectDelayMs = 2000;
+      await connectBridge({ manual: true });
+      sendResponse({ ok: true, connectionStatus });
+    })();
+    return true;
+  }
+  if (msg?.type === 'popup.disconnect') {
+    void (async () => {
+      connectionStatus = 'disconnected';
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      await connectBridge();
-      sendResponse({ ok: true });
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      await detachAllTabs();
+      if (ws) {
+        const socket = ws;
+        ws = null;
+        try {
+          socket.close(1000, 'User disconnected');
+        } catch {
+          // ignore
+        }
+      }
+      updateBadge(false);
+      sendResponse({ ok: true, connectionStatus });
     })();
     return true;
   }
   if (msg?.type === 'popup.setWsUrl') {
     void (async () => {
       await chrome.storage.local.set({ [WS_URL_STORAGE_KEY]: msg.wsUrl });
-      reconnectDelayMs = 2000;
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
       if (ws) ws.close();
-      await connectBridge();
-      sendResponse({ ok: true });
+      await connectBridge({ manual: true });
+      sendResponse({ ok: true, connectionStatus });
     })();
     return true;
   }
@@ -964,7 +1061,7 @@ chrome.alarms.get('baton-keepalive').then((alarm) => {
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'baton-keepalive') {
-    if (!ws && !reconnectTimer) {
+    if (!ws && !reconnectTimer && connectionStatus === 'standby') {
       void connectBridge();
     }
   }
