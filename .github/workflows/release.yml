@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing GitHub Release tag to publish to Chrome/Edge stores (e.g. v0.5.3)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -20,28 +26,42 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
-
-      - name: Package browser extension zip
+      - name: Build, test, and package extension
+        if: github.event_name == 'push'
         run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
           ZIP_NAME="browser-baton-extension-${GITHUB_REF_NAME}.zip"
           (cd dist/extension && zip -r "../../${ZIP_NAME}" . -x "*.map")
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
 
       - name: Create GitHub Release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" "${ZIP_NAME}" --generate-notes
 
       - name: Publish package to npm (Trusted Publishing / OIDC)
+        if: github.event_name == 'push'
         run: |
           npm install -g npm@latest
           npm --version
           npm publish --provenance --access public
+
+      - name: Download existing release zip
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "${TARGET_TAG}" --pattern "browser-baton-extension-*.zip"
+          ZIP_NAME=$(ls browser-baton-extension-*.zip | head -n1)
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TARGET_TAG}" >> "$GITHUB_ENV"
 
       - name: Publish to Chrome Web Store
         env:
@@ -53,10 +73,11 @@ jobs:
         run: node scripts/publish-stores.mjs "${ZIP_NAME}" --target chrome
 
       - name: Publish to Microsoft Edge Add-ons
+        if: ${{ !cancelled() }}
         env:
           EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
           EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
           EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
         run: |
           node scripts/publish-stores.mjs "${ZIP_NAME}" --target edge \
-            --notes "Automated release ${GITHUB_REF_NAME}. Local MCP bridge over 127.0.0.1 loopback (npx -y browser-baton@latest)."
+            --notes "Automated release ${RELEASE_TAG}. Local MCP bridge over 127.0.0.1 loopback (npx -y browser-baton@latest)."
