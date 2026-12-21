@@ -38,7 +38,17 @@ const CLOSED_SELECT_PROBE_FN = `function(requested) {
       .replace(/[\\t\\n\\f\\r ]+/g, ' ')
       .trim();
   const folded = (s) => normalizeLabel(s).toLowerCase();
-  const isDisabled = (el) => Boolean(el.disabled || (el.matches && el.matches(':disabled')));
+  const isDisabled = (el) => {
+    if (!el) return false;
+    if (el.disabled || (el.matches && el.matches(':disabled'))) return true;
+    const parent = el.parentElement;
+    return Boolean(
+      parent &&
+        parent.tagName &&
+        parent.tagName.toLowerCase() === 'optgroup' &&
+        parent.disabled,
+    );
+  };
   const reqStr = String(requested);
 
   let option = options.find((c) => c.value === reqStr) ?? null;
@@ -372,8 +382,17 @@ export async function selectNativeOption(
           if (this.value === targetVal) {
             return { value: this.value, matched: true };
           }
-          this.value = targetVal;
-          this.dispatchEvent(new Event('input', { bubbles: true }));
+          const option = Array.from(this.options || []).find((o) => o.value === targetVal && !o.disabled);
+          const optSetter =
+            typeof HTMLOptionElement === 'function'
+              ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')?.set
+              : undefined;
+          if (option && optSetter) {
+            optSetter.call(option, true);
+          } else {
+            this.value = targetVal;
+          }
+          this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
           this.dispatchEvent(new Event('change', { bubbles: true }));
           return { value: this.value, matched: this.value === targetVal };
         }`,

@@ -701,17 +701,21 @@ export function createBrowserMcpServer(
 
   server.tool(
     'browser_upload',
-    'Set local file path(s) on an <input type="file"> ElementRef (or wrapper containing one) via CDP DOM.setFileInputFiles.',
+    'Upload local file(s) to an <input type="file">, associated button/label, file chooser trigger, or dropzone identified by ElementRef or viewport (x, y) coordinates. Automatically falls back to chunked DataTransfer+File injection if Chrome denies local paths.',
     {
       tabId: z.number().int().optional(),
-      ref: z.string(),
+      ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
       files: z.array(z.string()).min(1),
       observeAfter: z.boolean().optional(),
     },
-    async ({ tabId, ref, files, observeAfter }) => {
+    async ({ tabId, ref, x, y, files, observeAfter }) => {
       const targetId = await engine.resolveTargetTabId(tabId);
       const receipt = await engine.uploadFiles(targetId, {
         ref,
+        x,
+        y,
         files,
         observeAfter: observeAfter ?? true,
       });

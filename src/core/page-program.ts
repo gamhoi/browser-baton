@@ -44,6 +44,7 @@ export async function runPageProgram(
 
   const receipts: TypedReceipt[] = [];
   let lastObs: ObservationResult = initialObs;
+  let obsDirty = false;
   let endedBy: ProgramEndedBy = 'completed';
 
   for (let i = 0; i < steps.length; i++) {
@@ -61,6 +62,7 @@ export async function runPageProgram(
         lastObs = await engine.observe(tabId, {
           includeScreenshot: step.includeScreenshot,
         });
+        obsDirty = false;
         receipt = {
           kind: 'finished',
           action: 'observe',
@@ -178,6 +180,9 @@ export async function runPageProgram(
     }
 
     receipts.push(receipt);
+    if (step.kind !== 'observe') {
+      obsDirty = true;
+    }
 
     if (receipt.kind === 'obscuredBy') {
       endedBy = 'obscuredBy';
@@ -211,6 +216,7 @@ export async function runPageProgram(
     if (receipt.openedNewTab && i < steps.length - 1) {
       endedBy = 'newTabOpened';
       lastObs = await engine.observe(tabId, { includeScreenshot: false });
+      obsDirty = false;
       break;
     }
 
@@ -227,6 +233,7 @@ export async function runPageProgram(
       if (remainingNeedsRef) {
         endedBy = 'documentChanged';
         lastObs = await engine.observe(tabId, { includeScreenshot: false });
+        obsDirty = false;
         break;
       }
     }
@@ -240,6 +247,7 @@ export async function runPageProgram(
     ) {
       const checkObs = await engine.observe(tabId, { includeScreenshot: false });
       lastObs = checkObs;
+      obsDirty = false;
 
       const newOrigin = getOrigin(checkObs.url);
       if (initialOrigin && newOrigin && newOrigin !== initialOrigin) {
@@ -263,6 +271,10 @@ export async function runPageProgram(
         break;
       }
     }
+  }
+
+  if (obsDirty && endedBy === 'completed') {
+    lastObs = await engine.observe(tabId, { includeScreenshot: false });
   }
 
   return {

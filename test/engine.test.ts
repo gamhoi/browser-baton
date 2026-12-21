@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import type { CdpEventListener, CdpTransport } from '../src/core/cdp.js';
 import { BrowserCoreEngine } from '../src/core/engine.js';
@@ -939,4 +942,338 @@ test('runProgram executes check, read, and navigate steps', async () => {
   assert.equal(res.stepReceipts[0]?.alreadyApplied, true);
   assert.equal(res.stepReceipts[1]?.observedValue, 'Program body');
   assert.equal(res.stepReceipts[2]?.action, 'navigate');
+});
+
+test('uploadFiles falls back to chunked DataTransfer+File script when DOM.setFileInputFiles throws Not allowed', async () => {
+  const tmpFile = path.join(os.tmpdir(), `baton-upload-test-${Date.now()}.txt`);
+  await fs.writeFile(tmpFile, 'hello baton upload');
+  try {
+    const base = createEngineMockTransport({ uploadProbeMode: 'direct' });
+    const origSend = base.transport.send.bind(base.transport);
+    const scriptSteps: string[] = [];
+    base.transport.send = async (tabId, method, params, sessionId) => {
+      if (method === 'DOM.setFileInputFiles') {
+        throw new Error('{"code":-32000,"message":"Not allowed"}');
+      }
+      if (
+        method === 'Runtime.callFunctionOn' &&
+        String(params?.functionDeclaration ?? '').includes('__batonUploadFiles')
+      ) {
+        const args = (params?.arguments as Array<{ value?: unknown }> | undefined) ?? [];
+        const step = String(args[1]?.value ?? '');
+        scriptSteps.push(step);
+        if (step === 'stage') return { result: { value: { status: 'staged' } } } as never;
+        if (step === 'assign') return { result: { value: { status: 'assigned', count: 1 } } } as never;
+        return { result: { value: { status: 'discarded' } } } as never;
+      }
+      return origSend(tabId, method, params, sessionId);
+    };
+
+    const engine = new BrowserCoreEngine(base.transport);
+    await engine.observe(1);
+    const receipt = await engine.uploadFiles(1, {
+      ref: 'e1',
+      files: [tmpFile],
+      observeAfter: false,
+    });
+    assert.equal(receipt.kind, 'finished');
+    assert.ok(scriptSteps.includes('stage'));
+    assert.ok(scriptSteps.includes('assign'));
+    assert.ok(scriptSteps.includes('discard'));
+  } finally {
+    await fs.unlink(tmpFile).catch(() => {});
+  }
+});
+
+test('fill without ref with clear=true sends selectAll command, calls select(), and reads back actual value', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let activeReadCalls = 0;
+  let calledSelect = false;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    base.cdpCalls.push({ method, params });
+    const expr = String(params?.expression ?? '');
+    if (method === 'Runtime.evaluate' && expr.includes('el.select()')) {
+      calledSelect = true;
+      return { result: { value: true } } as never;
+    }
+    if (method === 'Runtime.evaluate' && expr.includes('hasValue')) {
+      activeReadCalls++;
+      return {
+        result: {
+          value: {
+            hasValue: true,
+            value: activeReadCalls === 1 ? '67890' : '678998765',
+          },
+        },
+      } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const receipt = await engine.fill(1, {
+    x: 200,
+    y: 180,
+    value: '98765',
+    clear: true,
+    observeAfter: false,
+  });
+
+  assert.equal(calledSelect, true);
+  assert.ok(
+    base.cdpCalls.some(
+      (c) =>
+        c.method === 'Input.dispatchKeyEvent' &&
+        Array.isArray(c.params?.commands) &&
+        (c.params.commands as string[]).includes('selectAll'),
+    ),
+  );
+  // Must return actual read-back DOM value rather than blindly echoing requested value
+  assert.equal(receipt.observedValue, '678998765');
+  assert.equal(receipt.changed, true);
+});
+
+test('runProgram refreshes finalObservation after trailing scroll.edge step', async () => {
+  let scrollY = 0;
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (
+      method === 'Runtime.evaluate' &&
+      String(params?.expression ?? '').includes('window.scrollTo')
+    ) {
+      scrollY = 24015;
+      return { result: { value: scrollY } } as never;
+    }
+    if (method === 'Page.getLayoutMetrics') {
+      return {
+        cssVisualViewport: {
+          pageX: 0,
+          pageY: scrollY,
+          clientWidth: 1280,
+          clientHeight: 800,
+          scale: 1,
+        },
+        cssContentSize: { width: 1280, height: 24815 },
+      } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  const res = await engine.runProgram(1, [{ kind: 'scroll', edge: 'bottom' }]);
+  assert.equal(res.endedBy, 'completed');
+  assert.equal(res.finalObservation?.viewport.scrollY, 24015);
+});
+
+test('fill refuses readOnly/disabled elements and resolves inner effectiveObjectId for wrappers', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let mode: 'readonly' | 'wrapper' = 'readonly';
+  const selectObjectIds: string[] = [];
+  let releasedInner = false;
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('RESOLVE_FIELD_BODY'.toLowerCase()) === false && fn.includes('iframe_not_editable')) {
+      if (mode === 'readonly') {
+        return {
+          result: {
+            value: {
+              valid: true,
+              editable: false,
+              reason: 'element_readonly',
+              contentEditable: false,
+              resolvedViaWrapper: false,
+            },
+          },
+        } as never;
+      }
+      return {
+        result: {
+          value: {
+            valid: true,
+            editable: true,
+            value: 'old',
+            contentEditable: false,
+            resolvedViaWrapper: true,
+          },
+        },
+      } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && params?.returnByValue === false && fn.includes('resolved.__iframe')) {
+      return { result: { objectId: 'obj-inner-input' } } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && fn.includes('this.select()')) {
+      selectObjectIds.push(String(params?.objectId ?? ''));
+      return { result: { value: true } } as never;
+    }
+    if (method === 'Runtime.releaseObject' && params?.objectId === 'obj-inner-input') {
+      releasedInner = true;
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const refused = await engine.fill(1, { ref: 'e2', value: 'blocked', observeAfter: false });
+  assert.equal(refused.kind, 'actionRefused');
+  assert.equal(refused.reason, 'element_readonly');
+
+  mode = 'wrapper';
+  const ok = await engine.fill(1, { ref: 'e2', value: 'new', clear: true, observeAfter: false });
+  assert.equal(ok.kind, 'finished');
+  assert.ok(selectObjectIds.includes('obj-inner-input'));
+  assert.equal(releasedInner, true);
+});
+
+test('hover allows disabled elements while click still refuses them', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('allowDisabled')) {
+      const args = (params?.arguments as Array<{ value?: boolean }> | undefined) ?? [];
+      const allowDisabled = Boolean(args[0]?.value);
+      return {
+        result: {
+          value: allowDisabled ? { ok: true } : { ok: false, reason: 'element_disabled' },
+        },
+      } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const hoverRes = await engine.hover(1, { ref: 'e1', motionProfile: 'instant', observeAfter: false });
+  assert.equal(hoverRes.kind, 'finished');
+
+  const clickRes = await engine.click(1, { ref: 'e1', motionProfile: 'instant', observeAfter: false });
+  assert.equal(clickRes.kind, 'actionRefused');
+  assert.equal(clickRes.reason, 'element_disabled');
+});
+
+test('uploadFiles drop fallback refuses non-dropzones when wantsDrop returns ignored', async () => {
+  const base = createEngineMockTransport({ uploadProbeMode: 'none' });
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes("createElement('input')")) {
+      return { result: { objectId: 'obj-carrier-ignored' } } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('wantsDrop')) {
+      return { result: { value: { status: 'ignored', count: 0 } } } as never;
+    }
+    if (method === 'Runtime.releaseObject') {
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.uploadFiles(1, {
+    ref: 'e1',
+    files: ['/tmp/not-a-dropzone.txt'],
+    observeAfter: false,
+  });
+  assert.equal(res.kind, 'actionRefused');
+  assert.equal(res.reason, 'not_file_input');
+});
+
+test('download injects composedPath, navigation listener, and inline data URL decoder', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let capturedInstallScript = '';
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('__batonDlCapture') && expr.includes('onClick')) {
+        capturedInstallScript = expr;
+        return { result: { value: null } } as never;
+      }
+      if (expr.includes('__batonDlResult')) {
+        return { result: { value: null } } as never;
+      }
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  await engine.download(1, { ref: 'e1', timeoutMs: 120 });
+
+  assert.ok(capturedInstallScript.includes('composedPath'));
+  assert.ok(capturedInstallScript.includes("addEventListener('navigate', onNavigate)"));
+  assert.ok(capturedInstallScript.includes('decodeDataUrl'));
+});
+
+test('uploadFiles restricts upward sibling traversal to interactive triggers and stops at container boundaries', async () => {
+  const base = createEngineMockTransport({ uploadProbeMode: 'direct' });
+  const origSend = base.transport.send.bind(base.transport);
+  let probeScript = '';
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('isInteractiveTrigger')) {
+      probeScript = fn;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.uploadFiles(1, {
+    ref: 'e1',
+    files: ['/tmp/sample.txt'],
+    observeAfter: false,
+  });
+  assert.equal(res.kind, 'finished');
+  assert.ok(probeScript.includes('isInteractiveTrigger'));
+  assert.ok(probeScript.includes("'FORM'"));
+  assert.ok(probeScript.includes("'SECTION'"));
+  assert.ok(probeScript.includes("'MAIN'"));
+});
+
+test('uploadFiles supports viewport (x, y) targeting for bare dropzones without AXTree ref', async () => {
+  const base = createEngineMockTransport({ uploadProbeMode: 'none' });
+  const origSend = base.transport.send.bind(base.transport);
+  let releasedHitObj = false;
+  let usedElementFromPoint = false;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const expr = String(params?.expression ?? '');
+    if (method === 'Runtime.evaluate' && expr.includes('document.elementFromPoint')) {
+      usedElementFromPoint = true;
+      return { result: { objectId: 'obj-coord-dropzone' } } as never;
+    }
+    if (method === 'Runtime.evaluate' && expr.includes("createElement('input')")) {
+      return { result: { objectId: 'obj-carrier-coord' } } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('wantsDrop')) {
+      return { result: { value: { status: 'dropped', count: 1 } } } as never;
+    }
+    if (method === 'Runtime.releaseObject' && params?.objectId === 'obj-coord-dropzone') {
+      releasedHitObj = true;
+      return {} as never;
+    }
+    if (method === 'Runtime.releaseObject') {
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  const res = await engine.uploadFiles(1, {
+    x: 240,
+    y: 420,
+    files: ['/tmp/drop.txt'],
+    observeAfter: false,
+  });
+  assert.equal(res.kind, 'finished');
+  assert.equal(usedElementFromPoint, true);
+  assert.equal(releasedHitObj, true);
 });

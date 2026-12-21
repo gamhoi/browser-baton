@@ -283,3 +283,49 @@ test('selectNativeOption closes an already open <select> via blur/focus before s
   assert.equal(receipt.observedValue, 'CA');
   assert.ok(fnCalls.some((fn) => fn.includes('this.blur()')));
 });
+
+test('selectNativeOption probe checks optgroup disabled and fallback dispatches composed input event', async () => {
+  const fnCalls: string[] = [];
+  let callCount = 0;
+
+  const transport: CdpTransport = {
+    isConnected: () => true,
+    onEvent: () => () => {},
+    async hostCall() {
+      return {};
+    },
+    async send(_tabId, method, params) {
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-1' } } as never;
+      if (method === 'DOM.focus' || method === 'Input.dispatchKeyEvent') return {} as never;
+      if (method === 'Runtime.callFunctionOn') {
+        callCount += 1;
+        const decl = String(params?.functionDeclaration ?? '');
+        fnCalls.push(decl);
+        if (callCount === 1) {
+          return {
+            result: {
+              value: {
+                ok: true,
+                keyboard: false,
+                targetValue: 'OPT2',
+                selectedLabel: 'Option 2',
+                value: 'OPT1',
+                focused: false,
+                open: false,
+              },
+            },
+          } as never;
+        }
+        return { result: { value: { value: 'OPT2', matched: true } } } as never;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  };
+
+  const receipt = await selectNativeOption(transport, 1, baseEntry, 'Option 2');
+  assert.equal(receipt.kind, 'finished');
+  assert.equal(receipt.observedValue, 'OPT2');
+  assert.ok(fnCalls[0]?.includes("parent.tagName.toLowerCase() === 'optgroup'"));
+  assert.ok(fnCalls[1]?.includes('HTMLOptionElement.prototype'));
+  assert.ok(fnCalls[1]?.includes('composed: true'));
+});

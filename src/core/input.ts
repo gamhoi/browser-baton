@@ -409,25 +409,42 @@ export async function pressKeyChord(
   transport: CdpTransport,
   tabId: number,
   chord: string,
+  options: { commands?: string[]; sessionId?: string } = {},
 ): Promise<void> {
   const parsed = parseKeyChord(chord);
-  await transport.send(tabId, 'Input.dispatchKeyEvent', {
-    type: parsed.text ? 'keyDown' : 'rawKeyDown',
-    key: parsed.key,
-    code: parsed.code,
-    modifiers: parsed.modifiers,
-    windowsVirtualKeyCode: parsed.keyCode,
-    nativeVirtualKeyCode: parsed.keyCode,
-    ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
-  });
-  await transport.send(tabId, 'Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    key: parsed.key,
-    code: parsed.code,
-    modifiers: parsed.modifiers,
-    windowsVirtualKeyCode: parsed.keyCode,
-    nativeVirtualKeyCode: parsed.keyCode,
-  });
+  const autoCommands =
+    options.commands ??
+    (parsed.key.toLowerCase() === 'a' && (parsed.modifiers === 4 || parsed.modifiers === 2)
+      ? ['selectAll']
+      : undefined);
+  await transport.send(
+    tabId,
+    'Input.dispatchKeyEvent',
+    {
+      type: parsed.text ? 'keyDown' : 'rawKeyDown',
+      key: parsed.key,
+      code: parsed.code,
+      modifiers: parsed.modifiers,
+      windowsVirtualKeyCode: parsed.keyCode,
+      nativeVirtualKeyCode: parsed.keyCode,
+      ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
+      ...(autoCommands?.length ? { commands: autoCommands } : {}),
+    },
+    options.sessionId,
+  );
+  await transport.send(
+    tabId,
+    'Input.dispatchKeyEvent',
+    {
+      type: 'keyUp',
+      key: parsed.key,
+      code: parsed.code,
+      modifiers: parsed.modifiers,
+      windowsVirtualKeyCode: parsed.keyCode,
+      nativeVirtualKeyCode: parsed.keyCode,
+    },
+    options.sessionId,
+  );
 }
 
 export async function fillElement(
@@ -440,7 +457,12 @@ export async function fillElement(
     submit?: boolean;
     typingMode?: TypingMode;
   } = {},
-): Promise<{ observedValue?: string; changed: boolean; beforeValue?: string }> {
+): Promise<{
+  observedValue?: string;
+  changed: boolean;
+  beforeValue?: string;
+  refusedReason?: string;
+}> {
   const clear = options.clear ?? true;
   const typingMode = options.typingMode ?? 'fast';
 
@@ -448,8 +470,9 @@ export async function fillElement(
   let beforeValue: string | undefined;
   let isContentEditable = false;
   let resolvedViaWrapper = false;
+  let effectiveObjectId: string | null = objectId;
 
-  const TEXT_FIELD_PROBE_FN = `function() {
+  const RESOLVE_FIELD_BODY = `
     const textField = (el) => {
       if (!el || el.nodeType !== 1) return false;
       const tag = el.tagName.toLowerCase();
@@ -459,9 +482,11 @@ export async function fillElement(
       return !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(type);
     };
     let el = this && this.nodeType === 1 ? this : (this && this.parentElement);
-    if (!el) return { valid: false, contentEditable: false, resolvedViaWrapper: false };
+    if (!el) return null;
+    const hitTag = el.tagName.toLowerCase();
+    if (hitTag === 'iframe' || hitTag === 'frame') return { __iframe: true };
     if (textField(el)) {
-      if (el.isContentEditable && el.tagName.toLowerCase() !== 'input' && el.tagName.toLowerCase() !== 'textarea') {
+      if (el.isContentEditable && hitTag !== 'input' && hitTag !== 'textarea') {
         while (el.parentElement && el.parentElement.isContentEditable) {
           el = el.parentElement;
         }
@@ -474,173 +499,236 @@ export async function fillElement(
         for (let node = el, depth = 0; node && depth < 4; node = node.parentElement, depth += 1) {
           const fields = Array.from(node.querySelectorAll('input, textarea, [contenteditable]')).filter(textField);
           if (fields.length === 1) { el = fields[0]; break; }
-          if (fields.length > 1) break;
+          if (fields.length > 1) return null;
         }
       }
     }
-    const resolvedViaWrapper = el !== this;
-    if (resolvedViaWrapper && typeof el.focus === 'function') {
-      el.focus({ preventScroll: true });
+    if (!textField(el)) return null;
+    return el;
+  `;
+
+  const TEXT_FIELD_PROBE_FN = `function() {
+    const resolved = (function() { ${RESOLVE_FIELD_BODY} }).call(this);
+    if (resolved && resolved.__iframe) {
+      return { valid: false, editable: false, reason: 'iframe_not_editable', contentEditable: false, resolvedViaWrapper: false };
     }
-    const contentEditable = Boolean(el.isContentEditable);
-    const val = typeof el.value === 'string' ? el.value : (el.textContent || '');
-    return { valid: true, value: val, contentEditable, resolvedViaWrapper };
+    if (!resolved) {
+      return { valid: false, editable: false, reason: 'not_text_field', contentEditable: false, resolvedViaWrapper: false };
+    }
+    const disabled = Boolean(resolved.disabled || (resolved.matches && resolved.matches(':disabled')));
+    if (disabled) {
+      return { valid: true, editable: false, reason: 'element_disabled', contentEditable: Boolean(resolved.isContentEditable), resolvedViaWrapper: resolved !== this };
+    }
+    const readOnly = Boolean(resolved.readOnly);
+    if (readOnly) {
+      return { valid: true, editable: false, reason: 'element_readonly', contentEditable: Boolean(resolved.isContentEditable), resolvedViaWrapper: resolved !== this };
+    }
+    const resolvedViaWrapper = resolved !== this;
+    if (resolvedViaWrapper && typeof resolved.focus === 'function') {
+      resolved.focus({ preventScroll: true });
+    }
+    const contentEditable = Boolean(resolved.isContentEditable);
+    const val = typeof resolved.value === 'string' ? resolved.value : (resolved.textContent || '');
+    return { valid: true, editable: true, value: val, contentEditable, resolvedViaWrapper };
   }`;
 
-  if (objectId) {
-    const info = await transport
-      .send<{
-        result?: {
-          value?: {
-            valid?: boolean;
-            value?: string;
-            contentEditable: boolean;
-            resolvedViaWrapper?: boolean;
+  try {
+    if (objectId) {
+      const info = await transport
+        .send<{
+          result?: {
+            value?: {
+              valid?: boolean;
+              editable?: boolean;
+              reason?: string;
+              value?: string;
+              contentEditable: boolean;
+              resolvedViaWrapper?: boolean;
+            };
           };
+        }>(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            functionDeclaration: TEXT_FIELD_PROBE_FN,
+            returnByValue: true,
+          },
+          entry.sessionId,
+        )
+        .catch(() => undefined);
+      const val = info?.result?.value;
+      if (val && val.editable === false) {
+        return {
+          changed: false,
+          refusedReason: val.reason ?? 'not_editable',
         };
-      }>(
-        tabId,
-        'Runtime.callFunctionOn',
-        {
-          objectId,
-          functionDeclaration: TEXT_FIELD_PROBE_FN,
-          returnByValue: true,
-        },
-        entry.sessionId,
-      )
-      .catch(() => undefined);
-    beforeValue = info?.result?.value?.value;
-    isContentEditable = info?.result?.value?.contentEditable ?? false;
-    resolvedViaWrapper = info?.result?.value?.resolvedViaWrapper ?? false;
-  }
-
-  if (!resolvedViaWrapper) {
-    await transport.send(
-      tabId,
-      'DOM.focus',
-      { backendNodeId: entry.backendNodeId },
-      entry.sessionId,
-    );
-  }
-
-  if (clear) {
-    if (objectId && !isContentEditable) {
-      await transport
-        .send(
-          tabId,
-          'Runtime.callFunctionOn',
-          {
-            objectId,
-            functionDeclaration: `function() {
-              const tag = String(this.tagName || '').toLowerCase();
-              if ((tag === 'input' || tag === 'textarea') && typeof this.select === 'function') {
-                this.select();
-              }
-            }`,
-            returnByValue: true,
-          },
-          entry.sessionId,
-        )
-        .catch(() => {});
-    } else if (objectId && isContentEditable) {
-      await transport
-        .send(
-          tabId,
-          'Runtime.callFunctionOn',
-          {
-            objectId,
-            functionDeclaration: `function() {
-              let el = this;
-              while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
-              const doc = el.ownerDocument;
-              const sel = doc && doc.getSelection ? doc.getSelection() : null;
-              if (doc && sel) {
-                const range = doc.createRange();
-                range.selectNodeContents(el);
-                sel.removeAllRanges();
-                sel.addRange(range);
-              }
-            }`,
-            returnByValue: true,
-          },
-          entry.sessionId,
-        )
-        .catch(() => {});
-    }
-    const selectAll = process.platform === 'darwin' ? 'Meta+a' : 'Control+a';
-    await pressKeyChord(transport, tabId, selectAll);
-    await pressKeyChord(transport, tabId, 'Backspace');
-  }
-
-  if (typingMode === 'instant' || value.length > 120) {
-    await transport.send(tabId, 'Input.insertText', { text: value }, entry.sessionId);
-  } else {
-    const delay = typingMode === 'human' ? 28 : 4;
-    for (const ch of value) {
-      if (ch === '\n') {
-        await pressKeyChord(transport, tabId, 'Enter');
-      } else {
-        await transport.send(
-          tabId,
-          'Input.dispatchKeyEvent',
-          {
-            type: 'keyDown',
-            text: ch,
-            unmodifiedText: ch,
-            key: ch,
-          },
-          entry.sessionId,
-        );
-        await transport.send(
-          tabId,
-          'Input.dispatchKeyEvent',
-          {
-            type: 'keyUp',
-            key: ch,
-          },
-          entry.sessionId,
-        );
       }
-      if (delay > 0) await sleep(delay);
+      beforeValue = val?.value;
+      isContentEditable = val?.contentEditable ?? false;
+      resolvedViaWrapper = val?.resolvedViaWrapper ?? false;
+
+      if (resolvedViaWrapper) {
+        const innerRes = await transport
+          .send<{ result?: { objectId?: string } }>(
+            tabId,
+            'Runtime.callFunctionOn',
+            {
+              objectId,
+              functionDeclaration: `function() {
+                const resolved = (function() { ${RESOLVE_FIELD_BODY} }).call(this);
+                return resolved && !resolved.__iframe ? resolved : null;
+              }`,
+              returnByValue: false,
+            },
+            entry.sessionId,
+          )
+          .catch(() => undefined);
+        if (innerRes?.result?.objectId) {
+          effectiveObjectId = innerRes.result.objectId;
+        }
+      }
+    }
+
+    if (!resolvedViaWrapper) {
+      await transport.send(
+        tabId,
+        'DOM.focus',
+        { backendNodeId: entry.backendNodeId },
+        entry.sessionId,
+      );
+    }
+
+    if (clear) {
+      if (effectiveObjectId && !isContentEditable) {
+        await transport
+          .send(
+            tabId,
+            'Runtime.callFunctionOn',
+            {
+              objectId: effectiveObjectId,
+              functionDeclaration: `function() {
+                const tag = String(this.tagName || '').toLowerCase();
+                if ((tag === 'input' || tag === 'textarea') && typeof this.select === 'function') {
+                  this.select();
+                }
+              }`,
+              returnByValue: true,
+            },
+            entry.sessionId,
+          )
+          .catch(() => {});
+      } else if (effectiveObjectId && isContentEditable) {
+        await transport
+          .send(
+            tabId,
+            'Runtime.callFunctionOn',
+            {
+              objectId: effectiveObjectId,
+              functionDeclaration: `function() {
+                let el = this;
+                while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+                const doc = el.ownerDocument;
+                const sel = doc && doc.getSelection ? doc.getSelection() : null;
+                if (doc && sel) {
+                  const range = doc.createRange();
+                  range.selectNodeContents(el);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                }
+              }`,
+              returnByValue: true,
+            },
+            entry.sessionId,
+          )
+          .catch(() => {});
+      }
+      const selectAll = process.platform === 'darwin' ? 'Meta+a' : 'Control+a';
+      await pressKeyChord(transport, tabId, selectAll, { sessionId: entry.sessionId });
+      await pressKeyChord(transport, tabId, 'Backspace', { sessionId: entry.sessionId });
+    }
+
+    if (typingMode === 'instant' || value.length > 120) {
+      await transport.send(tabId, 'Input.insertText', { text: value }, entry.sessionId);
+    } else {
+      const delay = typingMode === 'human' ? 28 : 4;
+      for (const ch of value) {
+        if (ch === '\n') {
+          await pressKeyChord(transport, tabId, 'Enter', { sessionId: entry.sessionId });
+        } else {
+          await transport.send(
+            tabId,
+            'Input.dispatchKeyEvent',
+            {
+              type: 'keyDown',
+              text: ch,
+              unmodifiedText: ch,
+              key: ch,
+            },
+            entry.sessionId,
+          );
+          await transport.send(
+            tabId,
+            'Input.dispatchKeyEvent',
+            {
+              type: 'keyUp',
+              key: ch,
+            },
+            entry.sessionId,
+          );
+        }
+        if (delay > 0) await sleep(delay);
+      }
+    }
+
+    let observedValue: string | undefined;
+    if (effectiveObjectId) {
+      const after = await transport
+        .send<{ result?: { value?: string } }>(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId: effectiveObjectId,
+            functionDeclaration: `function() {
+              if (typeof this.value === 'string') return this.value;
+              if (this.isContentEditable) {
+                let el = this;
+                while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+                return el.textContent || '';
+              }
+              const inner = this.querySelector && this.querySelector('input, textarea');
+              if (inner && typeof inner.value === 'string') return inner.value;
+              return this.textContent || '';
+            }`,
+            returnByValue: true,
+          },
+          entry.sessionId,
+        )
+        .catch(() => undefined);
+      observedValue = after?.result?.value;
+    }
+
+    if (options.submit) {
+      await pressKeyChord(transport, tabId, 'Enter', { sessionId: entry.sessionId });
+    }
+
+    return {
+      beforeValue,
+      observedValue,
+      changed: observedValue !== beforeValue,
+    };
+  } finally {
+    if (effectiveObjectId && effectiveObjectId !== objectId) {
+      await transport
+        .send(
+          tabId,
+          'Runtime.releaseObject',
+          { objectId: effectiveObjectId },
+          entry.sessionId,
+        )
+        .catch(() => {});
     }
   }
-
-  let observedValue: string | undefined;
-  if (objectId) {
-    const after = await transport
-      .send<{ result?: { value?: string } }>(
-        tabId,
-        'Runtime.callFunctionOn',
-        {
-          objectId,
-          functionDeclaration: `function() {
-            if (typeof this.value === 'string') return this.value;
-            if (this.isContentEditable) {
-              let el = this;
-              while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
-              return el.textContent || '';
-            }
-            const inner = this.querySelector && this.querySelector('input, textarea');
-            if (inner && typeof inner.value === 'string') return inner.value;
-            return this.textContent || '';
-          }`,
-          returnByValue: true,
-        },
-        entry.sessionId,
-      )
-      .catch(() => undefined);
-    observedValue = after?.result?.value;
-  }
-
-  if (options.submit) {
-    await pressKeyChord(transport, tabId, 'Enter');
-  }
-
-  return {
-    beforeValue,
-    observedValue,
-    changed: observedValue !== beforeValue,
-  };
 }
 
 export async function scrollView(
@@ -655,12 +743,16 @@ export async function scrollView(
   },
 ): Promise<void> {
   if (options.edge === 'top' || options.edge === 'bottom') {
-    const expr =
+    const targetTop =
       options.edge === 'top'
-        ? `window.scrollTo({ top: 0, behavior: 'instant' })`
-        : `window.scrollTo({ top: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0), behavior: 'instant' })`;
+        ? '0'
+        : 'Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)';
     await transport.send(tabId, 'Runtime.evaluate', {
-      expression: expr,
+      expression: `new Promise((resolve) => {
+        window.scrollTo({ top: ${targetTop}, behavior: 'instant' });
+        requestAnimationFrame(() => resolve(window.scrollY));
+      })`,
+      awaitPromise: true,
       returnByValue: true,
     });
     return;
@@ -697,12 +789,19 @@ export async function scrollView(
           return (overflows(style.overflowY) && element.scrollHeight > element.clientHeight) ||
             (overflows(style.overflowX) && element.scrollWidth > element.clientWidth);
         };
+        const composedParent = (node) => {
+          if (!node) return null;
+          if (node.assignedSlot) return node.assignedSlot;
+          if (node.parentElement) return node.parentElement;
+          const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+          return root && root.host ? root.host : null;
+        };
         let element = document.elementFromPoint(x, y);
-        while (element && !scrolls(element)) element = element.parentElement;
+        while (element && !scrolls(element)) element = composedParent(element);
         const scroller = element || root;
         if (!scroller) return null;
         const read = () => ({ left: scroller.scrollLeft, top: scroller.scrollTop });
-        const until = performance.now() + 1500;
+        const until = performance.now() + 2500;
         let last = read();
         let still = performance.now();
         while (performance.now() < until) {

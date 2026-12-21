@@ -37,9 +37,28 @@ export async function captureScreenshot(
             return r.width > 0 && r.height > 0 && !img.complete;
           }).slice(0, 12);
           await Promise.race([
-            Promise.all(imgs.map(img => img.decode ? img.decode().catch(() => {}) : Promise.resolve())),
+            Promise.all(imgs.map(img =>
+              img.decode
+                ? img.decode().catch(() => img.complete && img.naturalWidth === 0)
+                : Promise.resolve()
+            )),
             new Promise(r => setTimeout(r, Math.max(0, deadline - Date.now())))
           ]);
+          await new Promise(r => {
+            const rafWait = Math.max(120, Math.min(400, deadline - Date.now()));
+            const timer = setTimeout(r, rafWait);
+            if (document.visibilityState === 'hidden' || typeof requestAnimationFrame !== 'function') {
+              clearTimeout(timer);
+              r();
+              return;
+            }
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                clearTimeout(timer);
+                r();
+              });
+            });
+          });
         })()`,
         awaitPromise: true,
         returnByValue: true,

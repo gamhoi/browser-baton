@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type {
   ElementReadKind,
   ElementRef,
@@ -777,7 +779,9 @@ export class BrowserCoreEngine {
           };
         }
         targetSessionId = entry.sessionId;
-        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+        const resolved = await resolveActionablePoint(this.transport, tabId, entry, {
+          allowDisabled: true,
+        });
         if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
           if (resolved.obscuredBy) {
             return {
@@ -989,11 +993,74 @@ export class BrowserCoreEngine {
           await sleep(60);
         }
 
+        const readActiveElementValue = async (): Promise<{
+          hasValue: boolean;
+          value?: string;
+        }> => {
+          const res = await this.transport
+            .send<{ result?: { value?: { hasValue?: boolean; value?: string } } }>(
+              tabId,
+              'Runtime.evaluate',
+              {
+                expression: `(() => {
+                  let el = document.activeElement;
+                  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+                    el = el.shadowRoot.activeElement;
+                  }
+                  if (!el) return { hasValue: false };
+                  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                    return { hasValue: true, value: String(el.value ?? '') };
+                  }
+                  if (el.isContentEditable) {
+                    return { hasValue: true, value: String(el.textContent ?? '') };
+                  }
+                  return { hasValue: false };
+                })()`,
+                returnByValue: true,
+              },
+            )
+            .catch(() => undefined);
+          return {
+            hasValue: Boolean(res?.result?.value?.hasValue),
+            value: res?.result?.value?.value,
+          };
+        };
+
+        const beforeRead = await readActiveElementValue();
+
         if (options.clear) {
+          await this.transport
+            .send(tabId, 'Runtime.evaluate', {
+              expression: `(() => {
+                let el = document.activeElement;
+                while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+                  el = el.shadowRoot.activeElement;
+                }
+                if (!el) return false;
+                if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && typeof el.select === 'function') {
+                  el.select();
+                  return true;
+                }
+                if (el.isContentEditable && el.ownerDocument) {
+                  const sel = el.ownerDocument.getSelection();
+                  if (sel) {
+                    const range = el.ownerDocument.createRange();
+                    range.selectNodeContents(el);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    return true;
+                  }
+                }
+                return false;
+              })()`,
+              returnByValue: true,
+            })
+            .catch(() => {});
           await pressKeyChord(
             this.transport,
             tabId,
             process.platform === 'darwin' ? 'Meta+a' : 'Control+a',
+            { commands: ['selectAll'] },
           );
           await pressKeyChord(this.transport, tabId, 'Backspace');
         }
@@ -1007,6 +1074,8 @@ export class BrowserCoreEngine {
         } else {
           await this.transport.send(tabId, 'Input.insertText', { text: options.value });
         }
+
+        const afterRead = await readActiveElementValue();
 
         if (options.submit) {
           await pressKeyChord(this.transport, tabId, 'Enter');
@@ -1027,8 +1096,11 @@ export class BrowserCoreEngine {
           kind: 'finished',
           action: 'fill',
           tabId,
-          changed: true,
-          observedValue: options.value,
+          changed:
+            beforeRead.hasValue && afterRead.hasValue
+              ? afterRead.value !== beforeRead.value
+              : true,
+          observedValue: afterRead.hasValue ? afterRead.value : options.value,
           transition: settled.transition,
           readiness: settled.readiness,
           observation,
@@ -1072,6 +1144,16 @@ export class BrowserCoreEngine {
         submit: options.submit,
         typingMode: options.typingMode,
       });
+
+      if (res.refusedReason) {
+        return {
+          kind: 'actionRefused',
+          action: 'fill',
+          tabId,
+          reason: res.refusedReason,
+          message: `Element ${options.ref} is not editable (${res.refusedReason}).`,
+        };
+      }
 
       const settled = options.submit
         ? await this.lifecycle.waitForSettlement(tabId, before, {
@@ -1650,40 +1732,72 @@ export class BrowserCoreEngine {
                 }
                 return btoa(bin);
               };
+              const decodeDataUrl = (url) => {
+                const m = /^data:([^,]*),([^#]*)/i.exec(url);
+                if (!m) return null;
+                const head = m[1].trim();
+                const body = m[2];
+                const isBase64 = /;\s*base64$/i.test(head);
+                if (isBase64) return body;
+                const decoded = body.replace(/%([0-9a-f]{2})/gi, (_, hex) =>
+                  String.fromCharCode(parseInt(hex, 16))
+                );
+                return btoa(decoded);
+              };
+              const captureUrl = (url, filename) => {
+                if (/^data:/i.test(url)) {
+                  const base64 = decodeDataUrl(url);
+                  if (base64 !== null) {
+                    window.__batonDlResult = { url, suggestedFilename: filename, base64 };
+                    return;
+                  }
+                }
+                fetch(url)
+                  .then((r) => r.arrayBuffer())
+                  .then((buf) => {
+                    window.__batonDlResult = {
+                      url,
+                      suggestedFilename: filename,
+                      base64: toBase64(buf),
+                    };
+                  })
+                  .catch((err) => {
+                    window.__batonDlResult = {
+                      url,
+                      suggestedFilename: filename,
+                      error: String(err),
+                    };
+                  });
+              };
               const onClick = (ev) => {
-                const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-                if (!a) return;
-                const href = a.getAttribute('href') || '';
-                const isDownload = a.hasAttribute('download');
-                if (!isDownload) return;
-                if (href.startsWith('blob:') || href.startsWith('data:')) {
+                const path = ev.composedPath ? ev.composedPath() : [];
+                const a =
+                  path.find((node) => node instanceof HTMLAnchorElement && node.hasAttribute('href')) ||
+                  (ev.target && ev.target.closest ? ev.target.closest('a[href]') : null);
+                if (!a || !a.hasAttribute('download')) return;
+                const href = a.href || a.getAttribute('href') || '';
+                if (/^(blob|data):/i.test(href)) {
                   ev.preventDefault();
                   const filename = a.getAttribute('download') || 'download';
-                  fetch(href)
-                    .then((r) => r.arrayBuffer())
-                    .then((buf) => {
-                      window.__batonDlResult = {
-                        url: href,
-                        suggestedFilename: filename,
-                        base64: toBase64(buf),
-                      };
-                    })
-                    .catch((err) => {
-                      window.__batonDlResult = {
-                        url: href,
-                        suggestedFilename: filename,
-                        error: String(err),
-                      };
-                    });
+                  captureUrl(href, filename);
+                }
+              };
+              const onNavigate = (ev) => {
+                if (!ev || ev.downloadRequest == null) return;
+                const url = ev.destination && ev.destination.url ? ev.destination.url : '';
+                if (/^(blob|data):/i.test(url) && !window.__batonDlResult) {
+                  captureUrl(url, ev.downloadRequest || 'download');
                 }
               };
               const cleanup = () => {
                 document.removeEventListener('click', onClick, true);
+                globalThis.navigation?.removeEventListener('navigate', onNavigate);
                 clearTimeout(timer);
                 delete window.__batonDlCapture;
               };
               const timer = setTimeout(cleanup, ${installTtlMs});
               document.addEventListener('click', onClick, true);
+              globalThis.navigation?.addEventListener('navigate', onNavigate);
               window.__batonDlCapture = { cleanup };
             })()`,
             returnByValue: true,
@@ -1848,10 +1962,275 @@ export class BrowserCoreEngine {
     });
   }
 
+  private static inferMimeType(filePath: string): string {
+    const ext = path.extname(filePath).toLowerCase();
+    const map: Record<string, string> = {
+      '.txt': 'text/plain',
+      '.json': 'application/json',
+      '.csv': 'text/csv',
+      '.pdf': 'application/pdf',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.html': 'text/html',
+      '.xml': 'application/xml',
+      '.zip': 'application/zip',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.xls': 'application/vnd.ms-excel',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.mp4': 'video/mp4',
+      '.mp3': 'audio/mpeg',
+    };
+    return map[ext] ?? 'application/octet-stream';
+  }
+
+  private async stageAndDeliverFilesViaScript(
+    tabId: number,
+    targetObjectId: string,
+    files: string[],
+    delivery: 'assign' | 'drop',
+    sessionId?: string,
+  ): Promise<{ status: string; count?: number }> {
+    const token = randomUUID();
+    const metadata: Array<{ name: string; type: string; size: number }> = [];
+    const CHUNK_SIZE = 256 * 1024;
+    const scriptFn = `function(tok, step, value) {
+      const uploads = (globalThis.__batonUploadFiles ??= new Map());
+      if (step === 'discard') {
+        uploads.delete(tok);
+        return { status: 'discarded' };
+      }
+      if (step === 'stage') {
+        for (const kept of uploads.keys()) if (kept !== tok) uploads.delete(kept);
+        const parts = uploads.get(tok) ?? [];
+        uploads.set(tok, parts);
+        const binary = atob(value.chunk);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        (parts[value.index] ??= []).push(bytes);
+        return { status: 'staged' };
+      }
+      const parts = uploads.get(tok) ?? [];
+      uploads.delete(tok);
+      const transfer = new DataTransfer();
+      if (step === 'assign') {
+        const input = this;
+        const Input = globalThis.HTMLInputElement;
+        if (
+          typeof Input !== 'function' ||
+          !(input instanceof Input) ||
+          String(input.type).toLowerCase() !== 'file' ||
+          input.disabled
+        ) {
+          return { status: 'not_file_input' };
+        }
+        if (value.length > 1 && !input.multiple) return { status: 'single_file_input' };
+        for (let i = 0; i < value.length; i++) {
+          const meta = value[i];
+          const file = new File(parts[i] ?? [], meta.name, meta.type ? { type: meta.type } : {});
+          if (file.size !== meta.size) return { status: 'size_mismatch' };
+          transfer.items.add(file);
+        }
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return { status: 'assigned', count: input.files.length };
+      }
+      if (step === 'drop') {
+        const target = this;
+        if (!(target instanceof Element) || !target.isConnected) {
+          return { status: 'not_connected', count: 0 };
+        }
+        for (let i = 0; i < value.length; i++) {
+          const meta = value[i];
+          const file = new File(parts[i] ?? [], meta.name, meta.type ? { type: meta.type } : {});
+          if (file.size !== meta.size) return { status: 'size_mismatch', count: 0 };
+          transfer.items.add(file);
+        }
+        const box = target.getBoundingClientRect();
+        const point = {
+          clientX: box.left + box.width / 2,
+          clientY: box.top + box.height / 2,
+        };
+        const makeDrag = (evType) =>
+          new DragEvent(evType, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            dataTransfer: transfer,
+            ...point,
+          });
+        const fire = (evType) => {
+          const event = makeDrag(evType);
+          target.dispatchEvent(event);
+          return event.defaultPrevented;
+        };
+        const wantsDrop = () => {
+          const page = target.ownerDocument;
+          const event = makeDrag('dragover');
+          let before = null;
+          let leaving = null;
+          const entering = () => { before = event.defaultPrevented; };
+          const left = () => { leaving = event.defaultPrevented; };
+          page.addEventListener('dragover', entering, true);
+          page.documentElement.addEventListener('dragover', left);
+          try {
+            target.dispatchEvent(event);
+          } finally {
+            page.removeEventListener('dragover', entering, true);
+            page.documentElement.removeEventListener('dragover', left);
+          }
+          if (before !== false) return false;
+          return leaving === null ? event.defaultPrevented : leaving;
+        };
+        fire('dragenter');
+        if (!wantsDrop()) {
+          fire('dragleave');
+          return { status: 'ignored', count: 0 };
+        }
+        return fire('drop')
+          ? { status: 'dropped', count: transfer.files.length }
+          : { status: 'ignored', count: 0 };
+      }
+      return { status: 'unknown_step' };
+    }`;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const filePath = files[i];
+        const buf = await fs.readFile(filePath);
+        metadata.push({
+          name: path.basename(filePath),
+          type: BrowserCoreEngine.inferMimeType(filePath),
+          size: buf.byteLength,
+        });
+        const b64 = buf.toString('base64');
+        if (b64.length === 0) {
+          await this.transport.send(
+            tabId,
+            'Runtime.callFunctionOn',
+            {
+              objectId: targetObjectId,
+              functionDeclaration: scriptFn,
+              arguments: [{ value: token }, { value: 'stage' }, { value: { index: i, chunk: '' } }],
+              returnByValue: true,
+            },
+            sessionId,
+          );
+        } else {
+          for (let offset = 0; offset < b64.length; offset += CHUNK_SIZE) {
+            const chunk = b64.slice(offset, offset + CHUNK_SIZE);
+            await this.transport.send(
+              tabId,
+              'Runtime.callFunctionOn',
+              {
+                objectId: targetObjectId,
+                functionDeclaration: scriptFn,
+                arguments: [{ value: token }, { value: 'stage' }, { value: { index: i, chunk } }],
+                returnByValue: true,
+              },
+              sessionId,
+            );
+          }
+        }
+      }
+
+      const finalRes = await this.transport.send<{
+        result?: { value?: { status?: string; count?: number } };
+      }>(
+        tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId: targetObjectId,
+          functionDeclaration: scriptFn,
+          arguments: [{ value: token }, { value: delivery }, { value: metadata }],
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      return {
+        status: finalRes?.result?.value?.status ?? 'unknown',
+        count: finalRes?.result?.value?.count,
+      };
+    } finally {
+      await this.transport
+        .send(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId: targetObjectId,
+            functionDeclaration: scriptFn,
+            arguments: [{ value: token }, { value: 'discard' }, { value: null }],
+            returnByValue: true,
+          },
+          sessionId,
+        )
+        .catch(() => {});
+    }
+  }
+
+  private async setFileInputWithFallback(
+    tabId: number,
+    target: { objectId?: string; backendNodeId?: number },
+    files: string[],
+    sessionId?: string,
+  ): Promise<{ ok: boolean; reason?: string; message?: string }> {
+    try {
+      await this.transport.send(
+        tabId,
+        'DOM.setFileInputFiles',
+        { ...target, files },
+        sessionId,
+      );
+      return { ok: true };
+    } catch {
+      let resolvedObjectId = target.objectId;
+      if (!resolvedObjectId && target.backendNodeId !== undefined) {
+        const res = await this.transport
+          .send<{ object?: { objectId?: string } }>(
+            tabId,
+            'DOM.resolveNode',
+            { backendNodeId: target.backendNodeId },
+            sessionId,
+          )
+          .catch(() => undefined);
+        resolvedObjectId = res?.object?.objectId;
+      }
+      if (!resolvedObjectId) {
+        return {
+          ok: false,
+          reason: 'not_file_input',
+          message: 'DOM.setFileInputFiles failed and target object could not be resolved for script fallback.',
+        };
+      }
+      const delivery = await this.stageAndDeliverFilesViaScript(
+        tabId,
+        resolvedObjectId,
+        files,
+        'assign',
+        sessionId,
+      );
+      if (delivery.status === 'assigned') {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        reason: delivery.status,
+        message: `Fallback script file upload failed (${delivery.status}).`,
+      };
+    }
+  }
+
   async uploadFiles(
     tabId: number,
     options: {
-      ref: ElementRef;
+      ref?: ElementRef;
+      x?: number;
+      y?: number;
       files: string[];
       observeAfter?: boolean;
     },
@@ -1861,321 +2240,472 @@ export class BrowserCoreEngine {
     }
 
     return this.withInputBracket(tabId, 'Uploading file…', async () => {
-      const entry = this.refs.resolve(tabId, options.ref);
-      if (!entry) {
-        return {
-          kind: 'staleRef',
-          action: 'upload',
-          tabId,
-          message: `Unknown or stale element ref "${options.ref}". Run browser_observe first.`,
-        };
-      }
+      let entry: ReturnType<RefRegistry['resolve']> | undefined;
+      let objectId: string | null = null;
+      let shouldReleaseObjectId = false;
+      const targetDesc = options.ref
+        ? options.ref
+        : options.x !== undefined && options.y !== undefined
+          ? `(${options.x}, ${options.y})`
+          : 'target';
 
-      const objectId = await resolveElementObjectId(this.transport, tabId, entry);
-      if (!objectId) {
+      if (options.ref) {
+        entry = this.refs.resolve(tabId, options.ref);
+        if (!entry) {
+          return {
+            kind: 'staleRef',
+            action: 'upload',
+            tabId,
+            message: `Unknown or stale element ref "${options.ref}". Run browser_observe first.`,
+          };
+        }
+        objectId = await resolveElementObjectId(this.transport, tabId, entry);
+        if (!objectId) {
+          return {
+            kind: 'actionRefused',
+            action: 'upload',
+            tabId,
+            reason: 'element_detached',
+            message: `Element ${options.ref} is detached.`,
+          };
+        }
+      } else if (options.x !== undefined && options.y !== undefined) {
+        const hitEval = await this.transport
+          .send<{ result?: { objectId?: string } }>(tabId, 'Runtime.evaluate', {
+            expression: `((x, y) => {
+              let el = document.elementFromPoint(x, y);
+              while (el && el.shadowRoot) {
+                const inner = el.shadowRoot.elementFromPoint(x, y);
+                if (!inner || inner === el) break;
+                el = inner;
+              }
+              return el || null;
+            })(${Math.round(options.x)}, ${Math.round(options.y)})`,
+            returnByValue: false,
+          })
+          .catch(() => undefined);
+        objectId = hitEval?.result?.objectId ?? null;
+        shouldReleaseObjectId = Boolean(objectId);
+        if (!objectId) {
+          return {
+            kind: 'actionRefused',
+            action: 'upload',
+            tabId,
+            reason: 'element_not_found',
+            message: `No element found at (${options.x}, ${options.y}).`,
+          };
+        }
+      } else {
         return {
           kind: 'actionRefused',
           action: 'upload',
           tabId,
-          reason: 'element_detached',
-          message: `Element ${options.ref} is detached.`,
+          reason: 'missing_target',
+          message: 'Provide either ref or (x, y) coordinates.',
         };
       }
 
-      const resolveFileInputDecl = `function() {
-        const selector = 'input[type="file" i]:enabled:not([webkitdirectory])';
-        const isFileInput = (el) =>
-          el instanceof HTMLInputElement &&
-          String(el.type || '').toLowerCase() === 'file' &&
-          !el.disabled &&
-          !el.hasAttribute('webkitdirectory');
-        if (isFileInput(this)) return { el: this, mode: 'direct' };
-        const nested = this.querySelector && this.querySelector(selector);
-        if (nested && isFileInput(nested)) return { el: nested, mode: 'associatedInput' };
-        if (this.tagName === 'LABEL' && isFileInput(this.control)) {
-          return { el: this.control, mode: 'associatedInput' };
-        }
-        let parent = this.parentElement;
-        for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
-          const matches = Array.from(parent.querySelectorAll(selector)).filter(isFileInput);
-          if (matches.length === 1) {
-            return { el: matches[0], mode: 'associatedInput' };
+      try {
+        const resolveFileInputDecl = `function() {
+          const selector = 'input[type="file" i]:enabled:not([webkitdirectory])';
+          const isFileInput = (el) =>
+            el instanceof HTMLInputElement &&
+            String(el.type || '').toLowerCase() === 'file' &&
+            !el.disabled &&
+            !el.hasAttribute('webkitdirectory');
+          if (isFileInput(this)) return { el: this, mode: 'direct' };
+          const nested = this.querySelector && this.querySelector(selector);
+          if (nested && isFileInput(nested)) return { el: nested, mode: 'associatedInput' };
+          const label = this.tagName === 'LABEL'
+            ? this
+            : (this.closest ? this.closest('label') : null);
+          if (label && isFileInput(label.control)) {
+            return { el: label.control, mode: 'associatedInput' };
           }
-          if (matches.length > 1) break;
-        }
-        return null;
-      }`;
+          const tag = String(this.tagName || '').toUpperCase();
+          const role = String((this.getAttribute && this.getAttribute('role')) || '').toLowerCase();
+          const isInteractiveTrigger =
+            tag === 'BUTTON' ||
+            tag === 'LABEL' ||
+            tag === 'INPUT' ||
+            role === 'button' ||
+            Boolean(this.hasAttribute && this.hasAttribute('tabindex'));
+          if (!isInteractiveTrigger) return null;
+          const stopTags = new Set([
+            'FORM', 'SECTION', 'MAIN', 'ARTICLE', 'NAV', 'HEADER', 'FOOTER', 'BODY', 'HTML',
+          ]);
+          let parent = this.parentElement;
+          for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
+            if (stopTags.has(String(parent.tagName || '').toUpperCase())) break;
+            const matches = Array.from(parent.querySelectorAll(selector)).filter(isFileInput);
+            if (matches.length === 1) {
+              return { el: matches[0], mode: 'associatedInput' };
+            }
+            if (matches.length > 1) break;
+          }
+          return null;
+        }`;
 
-      const probe = await this.transport
-        .send<{
-          result?: {
-            value?: {
-              mode?: 'direct' | 'associatedInput' | 'none';
-              multiple?: boolean;
-              isSelf?: boolean;
-              hasNestedFileInput?: boolean;
+        const probe = await this.transport
+          .send<{
+            result?: {
+              value?: {
+                mode?: 'direct' | 'associatedInput' | 'none';
+                multiple?: boolean;
+                isSelf?: boolean;
+                hasNestedFileInput?: boolean;
+              };
             };
-          };
-        }>(
-          tabId,
-          'Runtime.callFunctionOn',
-          {
-            objectId,
-            functionDeclaration: `function() {
-              const found = (${resolveFileInputDecl}).call(this);
-              if (!found) return { mode: 'none', multiple: false };
-              return { mode: found.mode, multiple: Boolean(found.el.multiple) };
-            }`,
-            returnByValue: true,
-          },
-          entry.sessionId,
-        )
-        .catch(() => undefined);
-
-      const probeVal = probe?.result?.value;
-      const detectedMode =
-        probeVal?.mode ??
-        (probeVal?.isSelf
-          ? 'direct'
-          : probeVal?.hasNestedFileInput
-            ? 'associatedInput'
-            : undefined);
-
-      if (detectedMode === 'direct' || detectedMode === 'associatedInput') {
-        if (options.files.length > 1 && probeVal?.multiple === false) {
-          return {
-            kind: 'actionRefused',
-            action: 'upload',
+          }>(
             tabId,
-            reason: 'single_file_input',
-            message: `Element ${options.ref} only accepts a single file, but ${options.files.length} files were provided.`,
-          };
-        }
+            'Runtime.callFunctionOn',
+            {
+              objectId,
+              functionDeclaration: `function() {
+                const found = (${resolveFileInputDecl}).call(this);
+                if (!found) return { mode: 'none', multiple: false };
+                return { mode: found.mode, multiple: Boolean(found.el.multiple) };
+              }`,
+              returnByValue: true,
+            },
+            entry?.sessionId,
+          )
+          .catch(() => undefined);
 
-        if (detectedMode === 'associatedInput') {
-          const assocObj = await this.transport
-            .send<{ result?: { objectId?: string } }>(
-              tabId,
-              'Runtime.callFunctionOn',
-              {
-                objectId,
-                functionDeclaration: `function() {
-                  const found = (${resolveFileInputDecl}).call(this);
-                  return found ? found.el : null;
-                }`,
-                returnByValue: false,
-              },
-              entry.sessionId,
-            )
-            .catch(() => undefined);
-          const childObjectId = assocObj?.result?.objectId;
-          if (!childObjectId) {
+        const probeVal = probe?.result?.value;
+        const detectedMode =
+          probeVal?.mode ??
+          (probeVal?.isSelf
+            ? 'direct'
+            : probeVal?.hasNestedFileInput
+              ? 'associatedInput'
+              : undefined);
+
+        if (detectedMode === 'direct' || detectedMode === 'associatedInput') {
+          if (options.files.length > 1 && probeVal?.multiple === false) {
             return {
               kind: 'actionRefused',
               action: 'upload',
               tabId,
-              reason: 'not_file_input',
-              message: `Failed to resolve associated file input for ${options.ref}.`,
+              reason: 'single_file_input',
+              message: `Element ${targetDesc} only accepts a single file, but ${options.files.length} files were provided.`,
             };
           }
-          await this.transport.send(
-            tabId,
-            'DOM.setFileInputFiles',
-            { objectId: childObjectId, files: options.files },
-            entry.sessionId,
-          );
-        } else {
-          await this.transport.send(
-            tabId,
-            'DOM.setFileInputFiles',
-            { backendNodeId: entry.backendNodeId, files: options.files },
-            entry.sessionId,
-          );
-        }
-      } else {
-        // File chooser fallback:
-        // intercept native file chooser dialog, click the button, and populate backendNodeId.
-        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
-        if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
-          return {
-            kind: 'actionRefused',
-            action: 'upload',
-            tabId,
-            reason: 'not_file_input',
-            message: `Element ${options.ref} is not an enabled <input type="file"> and cannot be clicked to open a file chooser.`,
-          };
-        }
 
-        let resolveChooser!: (
-          payload: { backendNodeId?: number; mode?: string } | null,
-        ) => void;
-        const chooserPromise = new Promise<{ backendNodeId?: number; mode?: string } | null>(
-          (resolve) => {
-            resolveChooser = resolve;
-          },
-        );
-        const timer = setTimeout(() => resolveChooser(null), 3000);
-        const unsubscribe = this.transport.onEvent((ev) => {
-          if (
-            ev.tabId === tabId &&
-            ev.method === 'Page.fileChooserOpened' &&
-            (ev.sessionId ?? undefined) === (entry.sessionId ?? undefined)
-          ) {
-            clearTimeout(timer);
-            resolveChooser(
-              (ev.params as { backendNodeId?: number; mode?: string } | undefined) ?? {},
-            );
-          }
-        });
-
-        try {
-          await this.transport.send(
-            tabId,
-            'Page.setInterceptFileChooserDialog',
-            { enabled: true },
-            entry.sessionId,
-          );
-          const targetPoint = { x: resolved.x, y: resolved.y };
-          const from = this.lastPointerByTab.get(tabId) ?? {
-            x: Math.max(0, targetPoint.x - 120),
-            y: Math.max(0, targetPoint.y - 80),
-          };
-          const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
-            motionProfile: 'instant',
-            sessionId: entry.sessionId,
-          });
-          this.lastPointerByTab.set(tabId, landed);
-
-          const chooser = await chooserPromise;
-          if (!chooser?.backendNodeId) {
-            // Drag-and-drop fallback:
-            // create a detached <input type="file" multiple>, populate via CDP, and dispatch DragEvents.
-            let dropped = false;
-            let carrierObjectId: string | undefined;
-            try {
-              const carrierEval = await this.transport
-                .send<{ result?: { objectId?: string } }>(
-                  tabId,
-                  'Runtime.evaluate',
-                  {
-                    expression: `(() => {
-                      const inp = document.createElement('input');
-                      inp.type = 'file';
-                      inp.multiple = true;
-                      return inp;
-                    })()`,
-                    returnByValue: false,
-                  },
-                  entry.sessionId,
-                )
-                .catch(() => undefined);
-              carrierObjectId = carrierEval?.result?.objectId;
-              if (carrierObjectId) {
-                await this.transport.send(
-                  tabId,
-                  'DOM.setFileInputFiles',
-                  { objectId: carrierObjectId, files: options.files },
-                  entry.sessionId,
-                );
-                const dropRes = await this.transport
-                  .send<{ result?: { value?: { status?: string; count?: number } } }>(
-                    tabId,
-                    'Runtime.callFunctionOn',
-                    {
-                      objectId,
-                      functionDeclaration: `function(carrier) {
-                        const target = this;
-                        if (!(target instanceof Element) || !target.isConnected) {
-                          return { status: 'not_connected', count: 0 };
-                        }
-                        if (!(carrier instanceof HTMLInputElement) || !carrier.files || carrier.files.length === 0) {
-                          return { status: 'no_files', count: 0 };
-                        }
-                        const transfer = new DataTransfer();
-                        for (const file of carrier.files) transfer.items.add(file);
-                        for (const type of ['dragenter', 'dragover', 'drop']) {
-                          target.dispatchEvent(new DragEvent(type, {
-                            bubbles: true,
-                            cancelable: true,
-                            dataTransfer: transfer,
-                          }));
-                        }
-                        return { status: 'dropped', count: carrier.files.length };
-                      }`,
-                      arguments: [{ objectId: carrierObjectId }],
-                      returnByValue: true,
-                    },
-                    entry.sessionId,
-                  )
-                  .catch(() => undefined);
-                dropped = dropRes?.result?.value?.status === 'dropped';
-              }
-            } finally {
-              if (carrierObjectId) {
-                await this.transport
-                  .send(
-                    tabId,
-                    'Runtime.releaseObject',
-                    { objectId: carrierObjectId },
-                    entry.sessionId,
-                  )
-                  .catch(() => {});
-              }
-            }
-
-            if (!dropped) {
+          if (detectedMode === 'associatedInput') {
+            const assocObj = await this.transport
+              .send<{ result?: { objectId?: string } }>(
+                tabId,
+                'Runtime.callFunctionOn',
+                {
+                  objectId,
+                  functionDeclaration: `function() {
+                    const found = (${resolveFileInputDecl}).call(this);
+                    return found ? found.el : null;
+                  }`,
+                  returnByValue: false,
+                },
+                entry?.sessionId,
+              )
+              .catch(() => undefined);
+            const childObjectId = assocObj?.result?.objectId;
+            if (!childObjectId) {
               return {
                 kind: 'actionRefused',
                 action: 'upload',
                 tabId,
                 reason: 'not_file_input',
-                message: `Element ${options.ref} is not an enabled <input type="file">, did not open a file chooser, and could not accept a file drop.`,
+                message: `Failed to resolve associated file input for ${targetDesc}.`,
               };
             }
-          } else {
-            if (options.files.length > 1 && chooser.mode !== 'selectMultiple') {
+            const delivered = await this.setFileInputWithFallback(
+              tabId,
+              { objectId: childObjectId },
+              options.files,
+              entry?.sessionId,
+            );
+            if (!delivered.ok) {
               return {
                 kind: 'actionRefused',
                 action: 'upload',
                 tabId,
-                reason: 'single_file_input',
-                message: `File chooser for ${options.ref} only accepts a single file, but ${options.files.length} files were provided.`,
+                reason: delivered.reason ?? 'upload_failed',
+                message: delivered.message ?? `Failed to upload files to ${targetDesc}.`,
               };
             }
+          } else {
+            const directTarget = entry
+              ? { backendNodeId: entry.backendNodeId }
+              : { objectId };
+            const delivered = await this.setFileInputWithFallback(
+              tabId,
+              directTarget,
+              options.files,
+              entry?.sessionId,
+            );
+            if (!delivered.ok) {
+              return {
+                kind: 'actionRefused',
+                action: 'upload',
+                tabId,
+                reason: delivered.reason ?? 'upload_failed',
+                message: delivered.message ?? `Failed to upload files to ${targetDesc}.`,
+              };
+            }
+          }
+        } else {
+          // File chooser fallback:
+          // intercept native file chooser dialog, click the button, and populate backendNodeId.
+          let targetPoint: Point;
+          if (entry) {
+            const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+            if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+              return {
+                kind: 'actionRefused',
+                action: 'upload',
+                tabId,
+                reason: 'not_file_input',
+                message: `Element ${targetDesc} is not an enabled <input type="file"> and cannot be clicked to open a file chooser.`,
+              };
+            }
+            targetPoint = { x: resolved.x, y: resolved.y };
+          } else {
+            targetPoint = { x: options.x!, y: options.y! };
+          }
+
+          let resolveChooser!: (
+            payload: { backendNodeId?: number; mode?: string } | null,
+          ) => void;
+          const chooserPromise = new Promise<{ backendNodeId?: number; mode?: string } | null>(
+            (resolve) => {
+              resolveChooser = resolve;
+            },
+          );
+          const timer = setTimeout(() => resolveChooser(null), 3000);
+          const unsubscribe = this.transport.onEvent((ev) => {
+            if (
+              ev.tabId === tabId &&
+              ev.method === 'Page.fileChooserOpened' &&
+              (ev.sessionId ?? undefined) === (entry?.sessionId ?? undefined)
+            ) {
+              clearTimeout(timer);
+              resolveChooser(
+                (ev.params as { backendNodeId?: number; mode?: string } | undefined) ?? {},
+              );
+            }
+          });
+
+          try {
             await this.transport.send(
               tabId,
-              'DOM.setFileInputFiles',
-              { backendNodeId: chooser.backendNodeId, files: options.files },
-              entry.sessionId,
-            );
-          }
-        } finally {
-          clearTimeout(timer);
-          unsubscribe();
-          await this.transport
-            .send(
-              tabId,
               'Page.setInterceptFileChooserDialog',
-              { enabled: false },
-              entry.sessionId,
-            )
-            .catch(() => undefined);
+              { enabled: true },
+              entry?.sessionId,
+            );
+            const from = this.lastPointerByTab.get(tabId) ?? {
+              x: Math.max(0, targetPoint.x - 120),
+              y: Math.max(0, targetPoint.y - 80),
+            };
+            const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+              motionProfile: 'instant',
+              sessionId: entry?.sessionId,
+            });
+            this.lastPointerByTab.set(tabId, landed);
+
+            const chooser = await chooserPromise;
+            if (!chooser?.backendNodeId) {
+              // Drag-and-drop fallback:
+              // create a detached <input type="file" multiple>, populate via CDP, and dispatch DragEvents.
+              let dropped = false;
+              let carrierObjectId: string | undefined;
+              try {
+                const carrierEval = await this.transport
+                  .send<{ result?: { objectId?: string } }>(
+                    tabId,
+                    'Runtime.evaluate',
+                    {
+                      expression: `(() => {
+                        const inp = document.createElement('input');
+                        inp.type = 'file';
+                        inp.multiple = true;
+                        return inp;
+                      })()`,
+                      returnByValue: false,
+                    },
+                    entry?.sessionId,
+                  )
+                  .catch(() => undefined);
+                carrierObjectId = carrierEval?.result?.objectId;
+                if (carrierObjectId) {
+                  try {
+                    await this.transport.send(
+                      tabId,
+                      'DOM.setFileInputFiles',
+                      { objectId: carrierObjectId, files: options.files },
+                      entry?.sessionId,
+                    );
+                    const dropRes = await this.transport
+                      .send<{ result?: { value?: { status?: string; count?: number } } }>(
+                        tabId,
+                        'Runtime.callFunctionOn',
+                        {
+                          objectId,
+                          functionDeclaration: `function(carrier) {
+                            const target = this;
+                            if (!(target instanceof Element) || !target.isConnected) {
+                              return { status: 'not_connected', count: 0 };
+                            }
+                            if (!(carrier instanceof HTMLInputElement) || !carrier.files || carrier.files.length === 0) {
+                              return { status: 'no_files', count: 0 };
+                            }
+                            const transfer = new DataTransfer();
+                            for (const file of carrier.files) transfer.items.add(file);
+                            const box = target.getBoundingClientRect();
+                            const point = {
+                              clientX: box.left + box.width / 2,
+                              clientY: box.top + box.height / 2,
+                            };
+                            const makeDrag = (evType) =>
+                              new DragEvent(evType, {
+                                bubbles: true,
+                                cancelable: true,
+                                composed: true,
+                                dataTransfer: transfer,
+                                ...point,
+                              });
+                            const fire = (evType) => {
+                              const event = makeDrag(evType);
+                              target.dispatchEvent(event);
+                              return event.defaultPrevented;
+                            };
+                            const wantsDrop = () => {
+                              const page = target.ownerDocument;
+                              const event = makeDrag('dragover');
+                              let before = null;
+                              let leaving = null;
+                              const entering = () => { before = event.defaultPrevented; };
+                              const left = () => { leaving = event.defaultPrevented; };
+                              page.addEventListener('dragover', entering, true);
+                              page.documentElement.addEventListener('dragover', left);
+                              try {
+                                target.dispatchEvent(event);
+                              } finally {
+                                page.removeEventListener('dragover', entering, true);
+                                page.documentElement.removeEventListener('dragover', left);
+                              }
+                              if (before !== false) return false;
+                              return leaving === null ? event.defaultPrevented : leaving;
+                            };
+                            fire('dragenter');
+                            if (!wantsDrop()) {
+                              fire('dragleave');
+                              return { status: 'ignored', count: 0 };
+                            }
+                            return fire('drop')
+                              ? { status: 'dropped', count: carrier.files.length }
+                              : { status: 'ignored', count: 0 };
+                          }`,
+                          arguments: [{ objectId: carrierObjectId }],
+                          returnByValue: true,
+                        },
+                        entry?.sessionId,
+                      )
+                      .catch(() => undefined);
+                    dropped = dropRes?.result?.value?.status === 'dropped';
+                  } catch {
+                    // When CDP denies local paths (e.g. -32000 Not allowed), fall back to chunked DataTransfer+File drop.
+                    const scriptDrop = await this.stageAndDeliverFilesViaScript(
+                      tabId,
+                      objectId,
+                      options.files,
+                      'drop',
+                      entry?.sessionId,
+                    ).catch(() => ({ status: 'failed' }));
+                    dropped = scriptDrop.status === 'dropped';
+                  }
+                }
+              } finally {
+                if (carrierObjectId) {
+                  await this.transport
+                    .send(
+                      tabId,
+                      'Runtime.releaseObject',
+                      { objectId: carrierObjectId },
+                      entry?.sessionId,
+                    )
+                    .catch(() => {});
+                }
+              }
+
+              if (!dropped) {
+                return {
+                  kind: 'actionRefused',
+                  action: 'upload',
+                  tabId,
+                  reason: 'not_file_input',
+                  message: `Element ${targetDesc} is not an enabled <input type="file">, did not open a file chooser, and could not accept a file drop.`,
+                };
+              }
+            } else {
+              if (options.files.length > 1 && chooser.mode !== 'selectMultiple') {
+                return {
+                  kind: 'actionRefused',
+                  action: 'upload',
+                  tabId,
+                  reason: 'single_file_input',
+                  message: `File chooser for ${targetDesc} only accepts a single file, but ${options.files.length} files were provided.`,
+                };
+              }
+              const delivered = await this.setFileInputWithFallback(
+                tabId,
+                { backendNodeId: chooser.backendNodeId },
+                options.files,
+                entry?.sessionId,
+              );
+              if (!delivered.ok) {
+                return {
+                  kind: 'actionRefused',
+                  action: 'upload',
+                  tabId,
+                  reason: delivered.reason ?? 'upload_failed',
+                  message: delivered.message ?? `Failed to upload files to ${targetDesc}.`,
+                };
+              }
+            }
+          } finally {
+            clearTimeout(timer);
+            unsubscribe();
+            await this.transport
+              .send(
+                tabId,
+                'Page.setInterceptFileChooserDialog',
+                { enabled: false },
+                entry?.sessionId,
+              )
+              .catch(() => undefined);
+          }
+        }
+
+        await sleep(150);
+        const observation = options.observeAfter
+          ? await this.observe(tabId, { includeScreenshot: false })
+          : undefined;
+
+        return {
+          kind: 'finished',
+          action: 'upload',
+          tabId,
+          changed: true,
+          observedValue: options.files.join(', '),
+          observation,
+        };
+      } finally {
+        if (shouldReleaseObjectId && objectId) {
+          await this.transport
+            .send(tabId, 'Runtime.releaseObject', { objectId }, entry?.sessionId)
+            .catch(() => {});
         }
       }
-
-      await sleep(150);
-      const observation = options.observeAfter
-        ? await this.observe(tabId, { includeScreenshot: false })
-        : undefined;
-
-      return {
-        kind: 'finished',
-        action: 'upload',
-        tabId,
-        changed: true,
-        observedValue: options.files.join(', '),
-        observation,
-      };
     });
   }
 

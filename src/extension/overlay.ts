@@ -116,10 +116,6 @@ declare global {
         background: transparent;
         z-index: 1;
       }
-      .baton-shield[data-mode="agent_idle"] {
-        pointer-events: auto;
-        cursor: pointer;
-      }
       .baton-border {
         position: fixed;
         inset: 0;
@@ -478,32 +474,50 @@ declare global {
     };
     applyModeToUi(ui, 'agent_idle');
 
-    // Prevent accidental scroll while Agent owns the visible page
-    const blockScroll = (e: Event) => {
-      if (ui.mode === 'agent_idle') {
-        e.preventDefault();
-        e.stopPropagation();
-      }
+    // Intercept user interactions in window capture phase
+    // so we never mount a full-screen pointer-events:auto shield that breaks CSS :hover.
+    const isIdleUserEvent = (e: Event): boolean =>
+      Boolean(
+        mounted &&
+          mounted.host.isConnected &&
+          mounted.host.style.display !== 'none' &&
+          mounted.mode === 'agent_idle' &&
+          e.isTrusted &&
+          !e.composedPath().includes(mounted.host),
+      );
+
+    const blockIdleScroll = (e: Event) => {
+      if (!isIdleUserEvent(e)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
     };
-    shield.addEventListener('wheel', blockScroll, { passive: false });
-    shield.addEventListener('touchmove', blockScroll, { passive: false });
+    window.addEventListener('wheel', blockIdleScroll, { capture: true, passive: false });
+    window.addEventListener('touchmove', blockIdleScroll, { capture: true, passive: false });
 
     // Absorb mouse-down without prematurely seizing control so bringing a
     // background Chrome window to the foreground does not trigger takeover.
-    shield.addEventListener('pointerdown', (e) => {
-      if (ui.mode !== 'agent_idle') return;
-      e.preventDefault();
-      e.stopPropagation();
-    });
+    window.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!isIdleUserEvent(e)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      },
+      true,
+    );
 
     // Only left-button clicks on an already-focused window hand control to user.
-    shield.addEventListener('click', (e) => {
-      if (ui.mode !== 'agent_idle') return;
-      if (!e.isTrusted || e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-      window.__batonOverlayEvent?.('takeControlPage');
-    });
+    window.addEventListener(
+      'click',
+      (e) => {
+        if (!isIdleUserEvent(e)) return;
+        if ((e as MouseEvent).button !== 0) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        window.__batonOverlayEvent?.('takeControlPage');
+      },
+      true,
+    );
 
     // Physical Esc hotkey takes control cleanly when user is focused on the page.
     window.addEventListener(

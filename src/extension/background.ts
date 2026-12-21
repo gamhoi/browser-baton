@@ -770,12 +770,17 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (tabId == null) return;
 
   if (method === 'Page.javascriptDialogOpening') {
-    const type = (params as { type?: string } | undefined)?.type;
-    void chrome.debugger
-      .sendCommand({ tabId }, 'Page.handleJavaScriptDialog', {
-        accept: type === 'alert',
-      })
-      .catch(() => {});
+    if (tabControlMode.get(tabId) !== 'user') {
+      const type = (params as { type?: string } | undefined)?.type;
+      const target = source.sessionId
+        ? { tabId, sessionId: source.sessionId }
+        : { tabId };
+      void chrome.debugger
+        .sendCommand(target, 'Page.handleJavaScriptDialog', {
+          accept: type === 'alert' || type === 'beforeunload',
+        })
+        .catch(() => {});
+    }
   }
 
   if (method === 'Runtime.bindingCalled') {

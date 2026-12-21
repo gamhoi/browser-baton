@@ -56,7 +56,7 @@ export async function resolveElementObjectId(
   }
 }
 
-const VISIBILITY_CHECK_FN = `function() {
+const VISIBILITY_CHECK_FN = `function(allowDisabled) {
   if (!this.isConnected) return { ok: false, reason: 'element_detached' };
   const view = this.ownerDocument && this.ownerDocument.defaultView;
   let cur = this;
@@ -74,7 +74,7 @@ const VISIBILITY_CHECK_FN = `function() {
       ) {
         return { ok: false, reason: 'element_hidden' };
       }
-      if (cur === this) {
+      if (cur === this && !allowDisabled) {
         if (
           (cur.matches && cur.matches(':disabled')) ||
           cur.getAttribute('aria-disabled') === 'true'
@@ -332,6 +332,7 @@ export async function resolveActionablePoint(
   transport: CdpTransport,
   tabId: number,
   entry: RefEntry,
+  options: { allowDisabled?: boolean } = {},
 ): Promise<ActionablePointResult> {
   const objectId = await resolveElementObjectId(transport, tabId, entry);
   if (!objectId) {
@@ -347,6 +348,7 @@ export async function resolveActionablePoint(
       'Runtime.callFunctionOn',
       {
         objectId,
+        arguments: [{ value: Boolean(options.allowDisabled) }],
         functionDeclaration: VISIBILITY_CHECK_FN,
         returnByValue: true,
       },
