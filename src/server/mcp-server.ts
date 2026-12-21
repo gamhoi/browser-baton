@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { BrowserCoreEngine } from '../core/engine.js';
@@ -167,6 +170,7 @@ export function createBrowserMcpServer(
       y: z.number().optional(),
       button: z.enum(['left', 'right', 'middle']).optional(),
       clickCount: z.number().int().min(1).max(3).optional(),
+      holdMs: z.number().int().min(0).max(15000).optional(),
       motionProfile: z.enum(['natural', 'subtle', 'instant']).optional(),
       observeAfter: z.boolean().optional(),
       requireApproval: z.boolean().optional(),
@@ -179,6 +183,7 @@ export function createBrowserMcpServer(
       y,
       button,
       clickCount,
+      holdMs,
       motionProfile,
       observeAfter,
       requireApproval,
@@ -191,6 +196,7 @@ export function createBrowserMcpServer(
         y,
         button,
         clickCount,
+        holdMs,
         motionProfile,
         observeAfter: observeAfter ?? true,
         requireApproval,
@@ -206,21 +212,105 @@ export function createBrowserMcpServer(
   );
 
   server.tool(
-    'browser_fill',
-    'Focus and type text into an input/textarea/contenteditable element identified by ElementRef.',
+    'browser_hover',
+    'Move the pointer to an ElementRef or viewport (x, y) coordinate without clicking (useful for hover menus, tooltips, and canvas highlights).',
     {
       tabId: z.number().int().optional(),
-      ref: z.string(),
+      ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      motionProfile: z.enum(['natural', 'subtle', 'instant']).optional(),
+      observeAfter: z.boolean().optional(),
+    },
+    async ({ tabId, ref, x, y, motionProfile, observeAfter }) => {
+      const targetId = await engine.resolveTargetTabId(tabId);
+      const receipt = await engine.hover(targetId, {
+        ref,
+        x,
+        y,
+        motionProfile,
+        observeAfter: observeAfter ?? true,
+      });
+      const { observation, ...meta } = receipt;
+      const content = [{ type: 'text' as const, text: JSON.stringify(meta, null, 2) }];
+      if (observation) {
+        return { content: [...content, ...buildObservationContent(observation)] };
+      }
+      return { content };
+    },
+  );
+
+  server.tool(
+    'browser_drag',
+    'Press and hold a mouse button while dragging across elements, coordinates, or multi-point paths (for whiteboards like tldraw/Excalidraw, sliders, drag-and-drop, and drawing). Always releases the mouse button cleanly.',
+    {
+      tabId: z.number().int().optional(),
+      fromRef: z.string().optional(),
+      toRef: z.string().optional(),
+      fromX: z.number().optional(),
+      fromY: z.number().optional(),
+      toX: z.number().optional(),
+      toY: z.number().optional(),
+      points: z.array(z.object({ x: z.number(), y: z.number() })).min(2).optional(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      motionProfile: z.enum(['natural', 'subtle', 'instant']).optional(),
+      observeAfter: z.boolean().optional(),
+    },
+    async ({
+      tabId,
+      fromRef,
+      toRef,
+      fromX,
+      fromY,
+      toX,
+      toY,
+      points,
+      button,
+      motionProfile,
+      observeAfter,
+    }) => {
+      const targetId = await engine.resolveTargetTabId(tabId);
+      const receipt = await engine.drag(targetId, {
+        fromRef,
+        toRef,
+        fromX,
+        fromY,
+        toX,
+        toY,
+        points,
+        button,
+        motionProfile,
+        observeAfter: observeAfter ?? true,
+      });
+      const { observation, ...meta } = receipt;
+      const content = [{ type: 'text' as const, text: JSON.stringify(meta, null, 2) }];
+      if (observation) {
+        return { content: [...content, ...buildObservationContent(observation)] };
+      }
+      return { content };
+    },
+  );
+
+  server.tool(
+    'browser_fill',
+    'Type text into an ElementRef, at viewport (x, y) coordinates (fillAt), or directly into the currently focused element/canvas (when ref and x,y are omitted).',
+    {
+      tabId: z.number().int().optional(),
+      ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
       value: z.string(),
       clear: z.boolean().optional(),
       submit: z.boolean().optional(),
       typingMode: z.enum(['human', 'fast', 'instant']).optional(),
       observeAfter: z.boolean().optional(),
     },
-    async ({ tabId, ref, value, clear, submit, typingMode, observeAfter }) => {
+    async ({ tabId, ref, x, y, value, clear, submit, typingMode, observeAfter }) => {
       const targetId = await engine.resolveTargetTabId(tabId);
       const receipt = await engine.fill(targetId, {
         ref,
+        x,
+        y,
         value,
         clear,
         submit,
@@ -288,20 +378,73 @@ export function createBrowserMcpServer(
 
   server.tool(
     'browser_scroll',
-    'Scroll the page in a direction or scroll a specific ElementRef into view.',
+    'Scroll the page in a direction, jump to top/bottom edge, or scroll a specific ElementRef into view.',
     {
       tabId: z.number().int().optional(),
       direction: z.enum(['up', 'down', 'left', 'right']).optional(),
       pixels: z.number().int().positive().optional(),
+      edge: z.enum(['top', 'bottom']).optional(),
       ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
       observeAfter: z.boolean().optional(),
     },
-    async ({ tabId, direction, pixels, ref, observeAfter }) => {
+    async ({ tabId, direction, pixels, edge, ref, x, y, observeAfter }) => {
       const targetId = await engine.resolveTargetTabId(tabId);
       const receipt = await engine.scroll(targetId, {
         direction,
         pixels,
+        edge,
         ref,
+        x,
+        y,
+        observeAfter: observeAfter ?? true,
+      });
+      const { observation, ...meta } = receipt;
+      const content = [{ type: 'text' as const, text: JSON.stringify(meta, null, 2) }];
+      if (observation) {
+        return { content: [...content, ...buildObservationContent(observation)] };
+      }
+      return { content };
+    },
+  );
+
+  server.tool(
+    'browser_read',
+    'Read text/html of the whole page or text/html/value/checked/attribute of a specific ElementRef without fetching the full Accessibility Tree.',
+    {
+      tabId: z.number().int().optional(),
+      ref: z.string().optional(),
+      kind: z.enum(['text', 'html', 'value', 'checked', 'attribute']).optional(),
+      attribute: z.string().optional(),
+      maxChars: z.number().int().positive().optional(),
+    },
+    async ({ tabId, ref, kind, attribute, maxChars }) => {
+      const targetId = await engine.resolveTargetTabId(tabId);
+      const receipt = await engine.read(targetId, {
+        ref,
+        kind,
+        attribute,
+        maxChars,
+      });
+      return { content: [{ type: 'text' as const, text: JSON.stringify(receipt, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    'browser_check',
+    'Idempotently check or uncheck a checkbox, radio button, switch, or aria-checked control (no-ops with alreadyApplied=true if already in the requested state).',
+    {
+      tabId: z.number().int().optional(),
+      ref: z.string(),
+      checked: z.boolean(),
+      observeAfter: z.boolean().optional(),
+    },
+    async ({ tabId, ref, checked, observeAfter }) => {
+      const targetId = await engine.resolveTargetTabId(tabId);
+      const receipt = await engine.check(targetId, {
+        ref,
+        checked,
         observeAfter: observeAfter ?? true,
       });
       const { observation, ...meta } = receipt;
@@ -412,15 +555,73 @@ export function createBrowserMcpServer(
 
   server.tool(
     'browser_capture',
-    'Capture a PNG screenshot of the viewport, full page, or a specific ElementRef (automatically redacting visible password inputs).',
+    'Capture a PNG screenshot (viewport, full page, or ElementRef, redacting visible password inputs) or export the current page as a PDF.',
     {
       tabId: z.number().int().optional(),
+      format: z.enum(['png', 'pdf']).optional(),
+      outputPath: z.string().optional(),
+      printBackground: z.boolean().optional(),
+      preferCssPageSize: z.boolean().optional(),
       fullPage: z.boolean().optional(),
       ref: z.string().optional(),
       redactPasswords: z.boolean().optional(),
     },
-    async ({ tabId, fullPage, ref, redactPasswords }) => {
+    async ({
+      tabId,
+      format,
+      outputPath,
+      printBackground,
+      preferCssPageSize,
+      fullPage,
+      ref,
+      redactPasswords,
+    }) => {
       const targetId = await engine.resolveTargetTabId(tabId);
+      if (format === 'pdf') {
+        const pdf = await engine.capturePdf(targetId, {
+          printBackground,
+          preferCssPageSize,
+        });
+        if (outputPath) {
+          await fs.mkdir(path.dirname(outputPath), { recursive: true });
+          await fs.writeFile(outputPath, Buffer.from(pdf.base64, 'base64'));
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    tabId: targetId,
+                    format: 'pdf',
+                    bytes: pdf.bytes,
+                    outputPath,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  tabId: targetId,
+                  format: 'pdf',
+                  bytes: pdf.bytes,
+                  base64: pdf.base64,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
       const shot = await engine.capture(targetId, {
         fullPage,
         ref,
@@ -442,6 +643,59 @@ export function createBrowserMcpServer(
           },
         ],
       };
+    },
+  );
+
+  server.tool(
+    'browser_download',
+    'Click an ElementRef or viewport (x, y) coordinate to trigger and capture a file download (supports http/https, blob:, and data: URLs), saving it to disk.',
+    {
+      tabId: z.number().int().optional(),
+      ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      outputPath: z.string().optional(),
+      timeoutMs: z.number().int().positive().optional(),
+      observeAfter: z.boolean().optional(),
+    },
+    async ({ tabId, ref, x, y, outputPath, timeoutMs, observeAfter }) => {
+      const targetId = await engine.resolveTargetTabId(tabId);
+      const res = await engine.download(targetId, {
+        ref,
+        x,
+        y,
+        timeoutMs,
+        observeAfter: observeAfter ?? false,
+      });
+      const { observation, ...meta } = res.receipt;
+      let savedPath: string | undefined;
+      if (res.receipt.kind === 'finished' && res.base64) {
+        const safeFilename = path
+          .basename(res.suggestedFilename || `download-${Date.now()}`)
+          .replace(/[^\w.\-]/g, '_');
+        savedPath =
+          outputPath ??
+          path.join(os.tmpdir(), 'browser-baton-downloads', safeFilename || `download-${Date.now()}`);
+        await fs.mkdir(path.dirname(savedPath), { recursive: true });
+        await fs.writeFile(savedPath, Buffer.from(res.base64, 'base64'));
+      }
+      const content = [
+        {
+          type: 'text' as const,
+          text: JSON.stringify(
+            {
+              ...meta,
+              ...(savedPath ? { outputPath: savedPath } : {}),
+            },
+            null,
+            2,
+          ),
+        },
+      ];
+      if (observation) {
+        return { content: [...content, ...buildObservationContent(observation)] };
+      }
+      return { content };
     },
   );
 
@@ -479,11 +733,33 @@ export function createBrowserMcpServer(
       y: z.number().optional(),
       button: z.enum(['left', 'right', 'middle']).optional(),
       clickCount: z.number().int().optional(),
+      holdMs: z.number().int().min(0).max(15000).optional(),
+      motionProfile: z.enum(['natural', 'subtle', 'instant']).optional(),
+    }),
+    z.object({
+      kind: z.literal('hover'),
+      ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      motionProfile: z.enum(['natural', 'subtle', 'instant']).optional(),
+    }),
+    z.object({
+      kind: z.literal('drag'),
+      fromRef: z.string().optional(),
+      toRef: z.string().optional(),
+      fromX: z.number().optional(),
+      fromY: z.number().optional(),
+      toX: z.number().optional(),
+      toY: z.number().optional(),
+      points: z.array(z.object({ x: z.number(), y: z.number() })).min(2).optional(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
       motionProfile: z.enum(['natural', 'subtle', 'instant']).optional(),
     }),
     z.object({
       kind: z.literal('fill'),
-      ref: z.string(),
+      ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
       value: z.string(),
       clear: z.boolean().optional(),
       submit: z.boolean().optional(),
@@ -495,7 +771,27 @@ export function createBrowserMcpServer(
       kind: z.literal('scroll'),
       direction: z.enum(['up', 'down', 'left', 'right']).optional(),
       pixels: z.number().optional(),
+      edge: z.enum(['top', 'bottom']).optional(),
       ref: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+    }),
+    z.object({
+      kind: z.literal('check'),
+      ref: z.string(),
+      checked: z.boolean(),
+    }),
+    z.object({
+      kind: z.literal('read'),
+      ref: z.string().optional(),
+      readKind: z.enum(['text', 'html', 'value', 'checked', 'attribute']).optional(),
+      attribute: z.string().optional(),
+      maxChars: z.number().int().positive().optional(),
+    }),
+    z.object({
+      kind: z.literal('navigate'),
+      url: z.string().optional(),
+      history: z.enum(['back', 'forward', 'reload']).optional(),
     }),
     z.object({
       kind: z.literal('wait'),

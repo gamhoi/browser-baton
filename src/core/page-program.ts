@@ -76,6 +76,32 @@ export async function runPageProgram(
           y: step.y,
           button: step.button,
           clickCount: step.clickCount,
+          holdMs: step.holdMs,
+          motionProfile: step.motionProfile,
+          observeAfter: false,
+        });
+        break;
+      }
+      case 'hover': {
+        receipt = await engine.hover(tabId, {
+          ref: step.ref,
+          x: step.x,
+          y: step.y,
+          motionProfile: step.motionProfile,
+          observeAfter: false,
+        });
+        break;
+      }
+      case 'drag': {
+        receipt = await engine.drag(tabId, {
+          fromRef: step.fromRef,
+          toRef: step.toRef,
+          fromX: step.fromX,
+          fromY: step.fromY,
+          toX: step.toX,
+          toY: step.toY,
+          points: step.points,
+          button: step.button,
           motionProfile: step.motionProfile,
           observeAfter: false,
         });
@@ -84,6 +110,8 @@ export async function runPageProgram(
       case 'fill': {
         receipt = await engine.fill(tabId, {
           ref: step.ref,
+          x: step.x,
+          y: step.y,
           value: step.value,
           clear: step.clear,
           submit: step.submit,
@@ -112,9 +140,35 @@ export async function runPageProgram(
         receipt = await engine.scroll(tabId, {
           direction: step.direction,
           pixels: step.pixels,
+          edge: step.edge,
           ref: step.ref,
+          x: step.x,
+          y: step.y,
           observeAfter: false,
         });
+        break;
+      }
+      case 'check': {
+        receipt = await engine.check(tabId, {
+          ref: step.ref,
+          checked: step.checked,
+          observeAfter: false,
+        });
+        break;
+      }
+      case 'read': {
+        receipt = await engine.read(tabId, {
+          ref: step.ref,
+          kind: step.readKind,
+          attribute: step.attribute,
+          maxChars: step.maxChars,
+        });
+        break;
+      }
+      case 'navigate': {
+        receipt = step.url
+          ? await engine.navigate(tabId, { kind: 'url', url: step.url })
+          : await engine.navigate(tabId, { kind: step.history ?? 'reload' });
         break;
       }
       case 'wait': {
@@ -178,7 +232,12 @@ export async function runPageProgram(
     }
 
     // Tripwire check on mutating actions
-    if (step.kind === 'click' || step.kind === 'fill' || step.kind === 'press') {
+    if (
+      step.kind === 'click' ||
+      step.kind === 'fill' ||
+      step.kind === 'press' ||
+      step.kind === 'check'
+    ) {
       const checkObs = await engine.observe(tabId, { includeScreenshot: false });
       lastObs = checkObs;
 

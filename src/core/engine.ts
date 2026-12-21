@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  ElementReadKind,
   ElementRef,
   MouseButton,
   NativeDialogInfo,
@@ -19,12 +20,19 @@ import {
   resolveElementObjectId,
 } from './actionability.js';
 import { observePage } from './ax-observe.js';
-import { captureScreenshot } from './capture.js';
+import {
+  capturePdf,
+  captureScreenshot,
+  type PdfCaptureOptions,
+  type PdfCaptureResult,
+} from './capture.js';
 import type { CdpTransport } from './cdp.js';
 import { selectNativeOption } from './closed-select.js';
 import {
   clickAtPoint,
+  dragPointerPath,
   fillElement,
+  hoverAtPoint,
   pressKeyChord,
   scrollView,
   type Point,
@@ -506,10 +514,18 @@ export class BrowserCoreEngine {
                   active.getAttribute?.('name') || '',
                   active.getAttribute?.('role') || '',
                   active.getAttribute?.('aria-label') || '',
+                  'checked' in active ? (active.checked ? '1' : '0') : '',
+                  active.getAttribute?.('aria-checked') || '',
+                  active.getAttribute?.('aria-pressed') || '',
+                  active.getAttribute?.('aria-selected') || '',
+                  active.getAttribute?.('aria-expanded') || '',
                   (active.textContent || '').trim().slice(0, 40),
                 ].join(':')
               : '';
             const openDialogs = document.querySelectorAll('dialog[open], [role="dialog"]').length;
+            const toggledCount = document.querySelectorAll(
+              'input:checked, [aria-checked="true"], [aria-pressed="true"], [aria-selected="true"], [aria-expanded="true"]',
+            ).length;
             const nodeCount = document.querySelectorAll('*').length;
             const textLen = document.body ? (document.body.innerText || '').length : 0;
             return {
@@ -517,6 +533,7 @@ export class BrowserCoreEngine {
               sig: [
                 location.href,
                 activeDesc,
+                toggledCount,
                 nodeCount,
                 textLen,
                 openDialogs,
@@ -547,6 +564,7 @@ export class BrowserCoreEngine {
       y?: number;
       button?: MouseButton;
       clickCount?: number;
+      holdMs?: number;
       motionProfile?: PointerMotionProfile;
       observeAfter?: boolean;
       requireApproval?: boolean;
@@ -640,6 +658,7 @@ export class BrowserCoreEngine {
       const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
         button: options.button,
         clickCount: options.clickCount,
+        holdMs: options.holdMs,
         motionProfile: options.motionProfile,
         sessionId: targetSessionId,
       });
@@ -729,10 +748,221 @@ export class BrowserCoreEngine {
     });
   }
 
+  async hover(
+    tabId: number,
+    options: {
+      ref?: ElementRef;
+      x?: number;
+      y?: number;
+      motionProfile?: PointerMotionProfile;
+      observeAfter?: boolean;
+    },
+  ): Promise<TypedReceipt> {
+    if (this.userPausedTabs.has(tabId)) {
+      return this.pausedReceipt('hover', tabId);
+    }
+
+    return this.withInputBracket(tabId, 'Hovering…', async () => {
+      let targetPoint: Point | undefined;
+      let targetSessionId: string | undefined;
+
+      if (options.ref) {
+        const entry = this.refs.resolve(tabId, options.ref);
+        if (!entry) {
+          return {
+            kind: 'staleRef',
+            action: 'hover',
+            tabId,
+            message: `Unknown or stale element ref "${options.ref}". Run browser_observe to refresh refs.`,
+          };
+        }
+        targetSessionId = entry.sessionId;
+        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+        if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+          if (resolved.obscuredBy) {
+            return {
+              kind: 'obscuredBy',
+              action: 'hover',
+              tabId,
+              obscuredBy: resolved.obscuredBy,
+              reason: resolved.reason,
+              message: `Element ${options.ref} is obscured by <${resolved.obscuredBy.tag}>.`,
+            };
+          }
+          return {
+            kind: 'actionRefused',
+            action: 'hover',
+            tabId,
+            reason: resolved.reason ?? 'not_actionable',
+            message: `Element ${options.ref} is not actionable (${resolved.reason}).`,
+          };
+        }
+        targetPoint = { x: resolved.x, y: resolved.y };
+      } else if (options.x !== undefined && options.y !== undefined) {
+        targetPoint = { x: options.x, y: options.y };
+      } else {
+        return {
+          kind: 'actionRefused',
+          action: 'hover',
+          tabId,
+          reason: 'missing_target',
+          message: 'Provide either ref or (x, y) coordinates.',
+        };
+      }
+
+      const from = this.lastPointerByTab.get(tabId) ?? {
+        x: Math.max(0, targetPoint.x - 100),
+        y: Math.max(0, targetPoint.y - 60),
+      };
+      const landed = await hoverAtPoint(this.transport, tabId, targetPoint, from, {
+        motionProfile: options.motionProfile,
+        sessionId: targetSessionId,
+      });
+      this.lastPointerByTab.set(tabId, landed);
+
+      await sleep(120);
+      const observation = options.observeAfter
+        ? await this.observe(tabId, { includeScreenshot: false })
+        : undefined;
+
+      return {
+        kind: 'finished',
+        action: 'hover',
+        tabId,
+        changed: true,
+        observedValue: `${landed.x},${landed.y}`,
+        observation,
+      };
+    });
+  }
+
+  async drag(
+    tabId: number,
+    options: {
+      fromRef?: ElementRef;
+      toRef?: ElementRef;
+      fromX?: number;
+      fromY?: number;
+      toX?: number;
+      toY?: number;
+      points?: Point[];
+      button?: MouseButton;
+      motionProfile?: PointerMotionProfile;
+      observeAfter?: boolean;
+    },
+  ): Promise<TypedReceipt> {
+    if (this.userPausedTabs.has(tabId)) {
+      return this.pausedReceipt('drag', tabId);
+    }
+
+    return this.withInputBracket(tabId, 'Dragging…', async () => {
+      let waypoints: Point[] = [];
+      let targetSessionId: string | undefined;
+
+      if (options.points && options.points.length >= 2) {
+        waypoints = options.points.map((p) => ({ x: p.x, y: p.y }));
+      } else {
+        let startPt: Point | undefined;
+        let endPt: Point | undefined;
+
+        if (options.fromRef) {
+          const entry = this.refs.resolve(tabId, options.fromRef);
+          if (!entry) {
+            return {
+              kind: 'staleRef',
+              action: 'drag',
+              tabId,
+              message: `Unknown or stale fromRef "${options.fromRef}". Run browser_observe to refresh refs.`,
+            };
+          }
+          targetSessionId = entry.sessionId;
+          const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+          if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+            return {
+              kind: 'actionRefused',
+              action: 'drag',
+              tabId,
+              reason: resolved.reason ?? 'not_actionable',
+              message: `Source element ${options.fromRef} is not actionable (${resolved.reason}).`,
+            };
+          }
+          startPt = { x: resolved.x, y: resolved.y };
+        } else if (options.fromX !== undefined && options.fromY !== undefined) {
+          startPt = { x: options.fromX, y: options.fromY };
+        }
+
+        if (options.toRef) {
+          const entry = this.refs.resolve(tabId, options.toRef);
+          if (!entry) {
+            return {
+              kind: 'staleRef',
+              action: 'drag',
+              tabId,
+              message: `Unknown or stale toRef "${options.toRef}". Run browser_observe to refresh refs.`,
+            };
+          }
+          targetSessionId = targetSessionId ?? entry.sessionId;
+          const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+          if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+            return {
+              kind: 'actionRefused',
+              action: 'drag',
+              tabId,
+              reason: resolved.reason ?? 'not_actionable',
+              message: `Target element ${options.toRef} is not actionable (${resolved.reason}).`,
+            };
+          }
+          endPt = { x: resolved.x, y: resolved.y };
+        } else if (options.toX !== undefined && options.toY !== undefined) {
+          endPt = { x: options.toX, y: options.toY };
+        }
+
+        if (!startPt || !endPt) {
+          return {
+            kind: 'actionRefused',
+            action: 'drag',
+            tabId,
+            reason: 'missing_target',
+            message:
+              'Provide either points (>=2 coordinates) or start (fromRef / fromX,fromY) and end (toRef / toX,toY).',
+          };
+        }
+        waypoints = [startPt, endPt];
+      }
+
+      const from = this.lastPointerByTab.get(tabId) ?? {
+        x: Math.max(0, waypoints[0].x - 80),
+        y: Math.max(0, waypoints[0].y - 60),
+      };
+      const landed = await dragPointerPath(this.transport, tabId, waypoints, from, {
+        button: options.button,
+        motionProfile: options.motionProfile,
+        sessionId: targetSessionId,
+      });
+      this.lastPointerByTab.set(tabId, landed);
+
+      await sleep(120);
+      const observation = options.observeAfter
+        ? await this.observe(tabId, { includeScreenshot: false })
+        : undefined;
+
+      return {
+        kind: 'finished',
+        action: 'drag',
+        tabId,
+        changed: true,
+        observedValue: `${waypoints[0].x},${waypoints[0].y}->${landed.x},${landed.y}`,
+        observation,
+      };
+    });
+  }
+
   async fill(
     tabId: number,
     options: {
-      ref: ElementRef;
+      ref?: ElementRef;
+      x?: number;
+      y?: number;
       value: string;
       clear?: boolean;
       submit?: boolean;
@@ -745,6 +975,66 @@ export class BrowserCoreEngine {
     }
 
     return this.withInputBracket(tabId, 'Typing…', async () => {
+      if (!options.ref) {
+        if (options.x !== undefined && options.y !== undefined) {
+          const targetPoint = { x: options.x, y: options.y };
+          const from = this.lastPointerByTab.get(tabId) ?? {
+            x: Math.max(0, targetPoint.x - 100),
+            y: Math.max(0, targetPoint.y - 60),
+          };
+          const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+            motionProfile: 'subtle',
+          });
+          this.lastPointerByTab.set(tabId, landed);
+          await sleep(60);
+        }
+
+        if (options.clear) {
+          await pressKeyChord(
+            this.transport,
+            tabId,
+            process.platform === 'darwin' ? 'Meta+a' : 'Control+a',
+          );
+          await pressKeyChord(this.transport, tabId, 'Backspace');
+        }
+
+        const before = this.lifecycle.snapshotState(tabId);
+        if (options.typingMode === 'human') {
+          for (const ch of options.value) {
+            await this.transport.send(tabId, 'Input.insertText', { text: ch });
+            await sleep(25 + Math.floor(Math.random() * 25));
+          }
+        } else {
+          await this.transport.send(tabId, 'Input.insertText', { text: options.value });
+        }
+
+        if (options.submit) {
+          await pressKeyChord(this.transport, tabId, 'Enter');
+        }
+
+        const settled = options.submit
+          ? await this.lifecycle.waitForSettlement(tabId, before, {
+              timeoutMs: 4000,
+              minWaitMs: 120,
+            })
+          : { transition: 'noNavigation' as const, readiness: 'ready' as const };
+
+        const observation = options.observeAfter
+          ? await this.observe(tabId, { includeScreenshot: false })
+          : undefined;
+
+        return {
+          kind: 'finished',
+          action: 'fill',
+          tabId,
+          changed: true,
+          observedValue: options.value,
+          transition: settled.transition,
+          readiness: settled.readiness,
+          observation,
+        };
+      }
+
       const entry = this.refs.resolve(tabId, options.ref);
       if (!entry) {
         return {
@@ -911,7 +1201,10 @@ export class BrowserCoreEngine {
     options: {
       direction?: 'up' | 'down' | 'left' | 'right';
       pixels?: number;
+      edge?: 'top' | 'bottom';
       ref?: ElementRef;
+      x?: number;
+      y?: number;
       observeAfter?: boolean;
     },
   ): Promise<TypedReceipt> {
@@ -939,6 +1232,9 @@ export class BrowserCoreEngine {
         await scrollView(this.transport, tabId, {
           direction: options.direction,
           pixels: options.pixels,
+          edge: options.edge,
+          x: options.x,
+          y: options.y,
         });
       }
 
@@ -954,6 +1250,601 @@ export class BrowserCoreEngine {
         changed: true,
         observation,
       };
+    });
+  }
+
+  async read(
+    tabId: number,
+    options: {
+      ref?: ElementRef;
+      kind?: ElementReadKind;
+      attribute?: string;
+      maxChars?: number;
+    } = {},
+  ): Promise<TypedReceipt> {
+    await this.ensureAttached(tabId);
+    const kind: ElementReadKind = options.kind ?? 'text';
+    const maxChars = Math.max(1, options.maxChars ?? 20_000);
+
+    let rawValue = '';
+    if (!options.ref) {
+      const expr =
+        kind === 'html'
+          ? 'document.documentElement ? document.documentElement.outerHTML : ""'
+          : 'document.body ? document.body.innerText : ""';
+      const res = await this.transport.send<{ result?: { value?: unknown } }>(
+        tabId,
+        'Runtime.evaluate',
+        { expression: expr, returnByValue: true },
+      );
+      rawValue = typeof res?.result?.value === 'string' ? res.result.value : '';
+    } else {
+      const entry = this.refs.resolve(tabId, options.ref);
+      if (!entry) {
+        return {
+          kind: 'staleRef',
+          action: 'read',
+          tabId,
+          message: `Unknown or stale element ref "${options.ref}". Run browser_observe first.`,
+        };
+      }
+      const objectId = await resolveElementObjectId(this.transport, tabId, entry);
+      if (!objectId) {
+        return {
+          kind: 'actionRefused',
+          action: 'read',
+          tabId,
+          reason: 'element_detached',
+          message: `Element ${options.ref} is detached.`,
+        };
+      }
+      const res = await this.transport.send<{ result?: { value?: unknown } }>(
+        tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          functionDeclaration: `function(readKind, attrName) {
+            if (readKind === 'html') return String(this.outerHTML ?? '');
+            if (readKind === 'value') {
+              if ('value' in this) return String(this.value ?? '');
+              if (this.isContentEditable) return String(this.innerText ?? '');
+              return '';
+            }
+            if (readKind === 'checked') {
+              const isNativeCheck =
+                this instanceof HTMLInputElement &&
+                (this.type === 'checkbox' || this.type === 'radio');
+              if (isNativeCheck) return Boolean(this.checked) ? 'true' : 'false';
+              const ariaChecked = this.getAttribute && this.getAttribute('aria-checked');
+              const ariaPressed = this.getAttribute && this.getAttribute('aria-pressed');
+              return ariaChecked === 'true' || ariaPressed === 'true' ? 'true' : 'false';
+            }
+            if (readKind === 'attribute') {
+              if (!attrName || !this.getAttribute) return '';
+              const val = this.getAttribute(attrName);
+              return val === null ? '' : String(val);
+            }
+            return String(this.innerText ?? this.textContent ?? '');
+          }`,
+          arguments: [{ value: kind }, { value: options.attribute ?? '' }],
+          returnByValue: true,
+        },
+        entry.sessionId,
+      );
+      rawValue = res?.result?.value === undefined || res?.result?.value === null
+        ? ''
+        : String(res.result.value);
+    }
+
+    const truncated = rawValue.length > maxChars;
+    const observedValue = truncated ? rawValue.slice(0, maxChars) : rawValue;
+
+    return {
+      kind: 'finished',
+      action: 'read',
+      tabId,
+      observedValue,
+      truncated,
+    };
+  }
+
+  async check(
+    tabId: number,
+    options: {
+      ref: ElementRef;
+      checked: boolean;
+      observeAfter?: boolean;
+    },
+  ): Promise<TypedReceipt> {
+    if (this.userPausedTabs.has(tabId)) {
+      return this.pausedReceipt('check', tabId);
+    }
+
+    return this.withInputBracket(
+      tabId,
+      options.checked ? 'Checking…' : 'Unchecking…',
+      async () => {
+        const entry = this.refs.resolve(tabId, options.ref);
+        if (!entry) {
+          return {
+            kind: 'staleRef',
+            action: 'check',
+            tabId,
+            message: `Unknown or stale element ref "${options.ref}". Run browser_observe first.`,
+          };
+        }
+
+        const objectId = await resolveElementObjectId(this.transport, tabId, entry);
+        if (!objectId) {
+          return {
+            kind: 'actionRefused',
+            action: 'check',
+            tabId,
+            reason: 'element_detached',
+            message: `Element ${options.ref} is detached.`,
+          };
+        }
+
+        const probeFn = `function() {
+          const role = (this.getAttribute && this.getAttribute('role')) || '';
+          const lowerRole = String(role).toLowerCase();
+          const hasAriaChecked = Boolean(this.hasAttribute && this.hasAttribute('aria-checked'));
+          const isNative =
+            this instanceof HTMLInputElement &&
+            (String(this.type || '').toLowerCase() === 'checkbox' ||
+              String(this.type || '').toLowerCase() === 'radio');
+          if (isNative) {
+            return {
+              checkable: true,
+              checked: Boolean(this.checked),
+              disabled: Boolean(this.disabled),
+            };
+          }
+          const checkableRoles = [
+            'checkbox',
+            'switch',
+            'menuitemcheckbox',
+            'radio',
+            'menuitemradio',
+            'option',
+          ];
+          if (hasAriaChecked || checkableRoles.includes(lowerRole)) {
+            return {
+              checkable: true,
+              checked: (this.getAttribute && this.getAttribute('aria-checked')) === 'true',
+              disabled:
+                (this.getAttribute && this.getAttribute('aria-disabled')) === 'true' ||
+                Boolean(this.disabled),
+            };
+          }
+          return { checkable: false, checked: false, disabled: false };
+        }`;
+
+        const probeRes = await this.transport.send<{
+          result?: {
+            value?: { checkable: boolean; checked: boolean; disabled: boolean };
+          };
+        }>(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            functionDeclaration: probeFn,
+            returnByValue: true,
+          },
+          entry.sessionId,
+        );
+        const probe = probeRes?.result?.value;
+
+        if (!probe?.checkable) {
+          return {
+            kind: 'actionRefused',
+            action: 'check',
+            tabId,
+            reason: 'not_checkable',
+            message: `Element ${options.ref} is not a checkbox, radio, switch, or aria-checked control.`,
+          };
+        }
+        if (probe.disabled) {
+          return {
+            kind: 'actionRefused',
+            action: 'check',
+            tabId,
+            reason: 'element_disabled',
+            message: `Element ${options.ref} is disabled.`,
+          };
+        }
+
+        if (probe.checked === options.checked) {
+          const observation = options.observeAfter
+            ? await this.observe(tabId, { includeScreenshot: false })
+            : undefined;
+          return {
+            kind: 'finished',
+            action: 'check',
+            tabId,
+            changed: false,
+            alreadyApplied: true,
+            observedValue: String(probe.checked),
+            observation,
+          };
+        }
+
+        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+        if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+          if (resolved.obscuredBy) {
+            return {
+              kind: 'obscuredBy',
+              action: 'check',
+              tabId,
+              obscuredBy: resolved.obscuredBy,
+              reason: resolved.reason,
+              message: `Element ${options.ref} is obscured by <${resolved.obscuredBy.tag}>.`,
+            };
+          }
+          return {
+            kind: 'actionRefused',
+            action: 'check',
+            tabId,
+            reason: resolved.reason ?? 'not_actionable',
+            message: `Element ${options.ref} is not actionable (${resolved.reason}).`,
+          };
+        }
+
+        const targetPoint = { x: resolved.x, y: resolved.y };
+        const from = this.lastPointerByTab.get(tabId) ?? {
+          x: Math.max(0, targetPoint.x - 100),
+          y: Math.max(0, targetPoint.y - 60),
+        };
+        const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+          motionProfile: 'subtle',
+          sessionId: entry.sessionId,
+        });
+        this.lastPointerByTab.set(tabId, landed);
+
+        await sleep(120);
+
+        const afterObjectId = await resolveElementObjectId(this.transport, tabId, entry);
+        let afterChecked = probe.checked;
+        if (afterObjectId) {
+          const afterRes = await this.transport
+            .send<{
+              result?: {
+                value?: { checkable: boolean; checked: boolean; disabled: boolean };
+              };
+            }>(
+              tabId,
+              'Runtime.callFunctionOn',
+              {
+                objectId: afterObjectId,
+                functionDeclaration: probeFn,
+                returnByValue: true,
+              },
+              entry.sessionId,
+            )
+            .catch(() => undefined);
+          if (afterRes?.result?.value?.checkable) {
+            afterChecked = afterRes.result.value.checked;
+          }
+        }
+
+        const observation = options.observeAfter
+          ? await this.observe(tabId, { includeScreenshot: false })
+          : undefined;
+
+        return {
+          kind: 'finished',
+          action: 'check',
+          tabId,
+          changed: afterChecked !== probe.checked,
+          alreadyApplied: false,
+          observedValue: String(afterChecked),
+          observation,
+        };
+      },
+    );
+  }
+
+  async download(
+    tabId: number,
+    options: {
+      ref?: ElementRef;
+      x?: number;
+      y?: number;
+      timeoutMs?: number;
+      observeAfter?: boolean;
+    },
+  ): Promise<{
+    receipt: TypedReceipt;
+    base64?: string;
+    suggestedFilename?: string;
+    url?: string;
+  }> {
+    if (this.userPausedTabs.has(tabId)) {
+      return { receipt: this.pausedReceipt('download', tabId) };
+    }
+
+    const timeoutMs = options.timeoutMs ?? 15_000;
+
+    return this.withInputBracket(tabId, 'Downloading…', async () => {
+      let targetPoint: Point | undefined;
+      let targetSessionId: string | undefined;
+
+      if (options.ref) {
+        const entry = this.refs.resolve(tabId, options.ref);
+        if (!entry) {
+          return {
+            receipt: {
+              kind: 'staleRef',
+              action: 'download',
+              tabId,
+              message: `Unknown or stale element ref "${options.ref}". Run browser_observe first.`,
+            },
+          };
+        }
+        targetSessionId = entry.sessionId;
+        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+        if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+          if (resolved.obscuredBy) {
+            return {
+              receipt: {
+                kind: 'obscuredBy',
+                action: 'download',
+                tabId,
+                obscuredBy: resolved.obscuredBy,
+                reason: resolved.reason,
+                message: `Element ${options.ref} is obscured by <${resolved.obscuredBy.tag}>.`,
+              },
+            };
+          }
+          return {
+            receipt: {
+              kind: 'actionRefused',
+              action: 'download',
+              tabId,
+              reason: resolved.reason ?? 'not_actionable',
+              message: `Element ${options.ref} is not actionable (${resolved.reason}).`,
+            },
+          };
+        }
+        targetPoint = { x: resolved.x, y: resolved.y };
+      } else if (options.x !== undefined && options.y !== undefined) {
+        targetPoint = { x: options.x, y: options.y };
+      } else {
+        return {
+          receipt: {
+            kind: 'actionRefused',
+            action: 'download',
+            tabId,
+            reason: 'missing_target',
+            message: 'Provide either ref or (x, y) coordinates.',
+          },
+        };
+      }
+
+      let dlEvent: { url?: string; suggestedFilename?: string } | null = null;
+      const unsubscribe = this.transport.onEvent((ev) => {
+        if (ev.tabId === tabId && ev.method === 'Page.downloadWillBegin') {
+          const p = ev.params as { url?: string; suggestedFilename?: string } | undefined;
+          dlEvent = { url: p?.url, suggestedFilename: p?.suggestedFilename };
+        }
+      });
+
+      const installTtlMs = timeoutMs + 2000;
+      await this.transport
+        .send(
+          tabId,
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              delete window.__batonDlResult;
+              if (window.__batonDlCapture && typeof window.__batonDlCapture.cleanup === 'function') {
+                window.__batonDlCapture.cleanup();
+              }
+              const toBase64 = (buf) => {
+                const bytes = new Uint8Array(buf);
+                let bin = '';
+                const chunk = 0x8000;
+                for (let i = 0; i < bytes.length; i += chunk) {
+                  bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                }
+                return btoa(bin);
+              };
+              const onClick = (ev) => {
+                const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+                if (!a) return;
+                const href = a.getAttribute('href') || '';
+                const isDownload = a.hasAttribute('download');
+                if (!isDownload) return;
+                if (href.startsWith('blob:') || href.startsWith('data:')) {
+                  ev.preventDefault();
+                  const filename = a.getAttribute('download') || 'download';
+                  fetch(href)
+                    .then((r) => r.arrayBuffer())
+                    .then((buf) => {
+                      window.__batonDlResult = {
+                        url: href,
+                        suggestedFilename: filename,
+                        base64: toBase64(buf),
+                      };
+                    })
+                    .catch((err) => {
+                      window.__batonDlResult = {
+                        url: href,
+                        suggestedFilename: filename,
+                        error: String(err),
+                      };
+                    });
+                }
+              };
+              const cleanup = () => {
+                document.removeEventListener('click', onClick, true);
+                clearTimeout(timer);
+                delete window.__batonDlCapture;
+              };
+              const timer = setTimeout(cleanup, ${installTtlMs});
+              document.addEventListener('click', onClick, true);
+              window.__batonDlCapture = { cleanup };
+            })()`,
+            returnByValue: true,
+          },
+          targetSessionId,
+        )
+        .catch(() => {});
+
+      try {
+        const from = this.lastPointerByTab.get(tabId) ?? {
+          x: Math.max(0, targetPoint.x - 100),
+          y: Math.max(0, targetPoint.y - 60),
+        };
+        const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+          motionProfile: 'subtle',
+          sessionId: targetSessionId,
+        });
+        this.lastPointerByTab.set(tabId, landed);
+
+        const deadline = Date.now() + timeoutMs;
+        let capturedResult: {
+          url?: string;
+          suggestedFilename?: string;
+          base64?: string;
+        } | null = null;
+
+        while (Date.now() < deadline) {
+          if (dlEvent) {
+            capturedResult = {
+              url: (dlEvent as { url?: string; suggestedFilename?: string }).url,
+              suggestedFilename: (dlEvent as { url?: string; suggestedFilename?: string })
+                .suggestedFilename,
+            };
+            break;
+          }
+          const poll = await this.transport
+            .send<{
+              result?: {
+                value?: {
+                  url?: string;
+                  suggestedFilename?: string;
+                  base64?: string;
+                  error?: string;
+                };
+              };
+            }>(
+              tabId,
+              'Runtime.evaluate',
+              {
+                expression: 'window.__batonDlResult || null',
+                returnByValue: true,
+              },
+              targetSessionId,
+            )
+            .catch(() => undefined);
+          if (poll?.result?.value) {
+            capturedResult = {
+              url: poll.result.value.url,
+              suggestedFilename: poll.result.value.suggestedFilename,
+              base64: poll.result.value.base64,
+            };
+            break;
+          }
+          await sleep(100);
+        }
+
+        if (!capturedResult) {
+          return {
+            receipt: {
+              kind: 'failed',
+              action: 'download',
+              tabId,
+              reason: 'no_download',
+              message: `No download started within ${timeoutMs}ms.`,
+            },
+          };
+        }
+
+        let base64 = capturedResult.base64;
+        const url = capturedResult.url;
+        const suggestedFilename = capturedResult.suggestedFilename;
+
+        if (!base64 && url) {
+          if (url.startsWith('data:')) {
+            const commaIdx = url.indexOf(',');
+            if (commaIdx !== -1) {
+              const meta = url.slice(0, commaIdx);
+              const body = url.slice(commaIdx + 1);
+              base64 = meta.includes(';base64')
+                ? body
+                : Buffer.from(decodeURIComponent(body), 'utf8').toString('base64');
+            }
+          } else if (/^https?:\/\//i.test(url)) {
+            const fetchRes = await this.transport
+              .send<{ result?: { value?: string | null } }>(
+                tabId,
+                'Runtime.evaluate',
+                {
+                  expression: `(async (u) => {
+                    const res = await fetch(u, { credentials: 'include' });
+                    if (!res.ok) return null;
+                    const buf = await res.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    return btoa(bin);
+                  })(${JSON.stringify(url)})`,
+                  awaitPromise: true,
+                  returnByValue: true,
+                },
+                targetSessionId,
+              )
+              .catch(() => undefined);
+            if (typeof fetchRes?.result?.value === 'string') {
+              base64 = fetchRes.result.value;
+            }
+          }
+        }
+
+        const bytes = base64 ? Buffer.from(base64, 'base64').byteLength : undefined;
+        const observation = options.observeAfter
+          ? await this.observe(tabId, { includeScreenshot: false })
+          : undefined;
+
+        return {
+          receipt: {
+            kind: 'finished',
+            action: 'download',
+            tabId,
+            changed: true,
+            suggestedFilename,
+            downloadUrl: url,
+            bytes,
+            observation,
+          },
+          base64,
+          suggestedFilename,
+          url,
+        };
+      } finally {
+        unsubscribe();
+        await this.transport
+          .send(
+            tabId,
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                if (window.__batonDlCapture && typeof window.__batonDlCapture.cleanup === 'function') {
+                  window.__batonDlCapture.cleanup();
+                }
+                delete window.__batonDlResult;
+              })()`,
+              returnByValue: true,
+            },
+            targetSessionId,
+          )
+          .catch(() => {});
+      }
     });
   }
 
@@ -991,25 +1882,49 @@ export class BrowserCoreEngine {
         };
       }
 
+      const resolveFileInputDecl = `function() {
+        const selector = 'input[type="file" i]:enabled:not([webkitdirectory])';
+        const isFileInput = (el) =>
+          el instanceof HTMLInputElement &&
+          String(el.type || '').toLowerCase() === 'file' &&
+          !el.disabled &&
+          !el.hasAttribute('webkitdirectory');
+        if (isFileInput(this)) return { el: this, mode: 'direct' };
+        const nested = this.querySelector && this.querySelector(selector);
+        if (nested && isFileInput(nested)) return { el: nested, mode: 'associatedInput' };
+        if (this.tagName === 'LABEL' && isFileInput(this.control)) {
+          return { el: this.control, mode: 'associatedInput' };
+        }
+        let parent = this.parentElement;
+        for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
+          const matches = Array.from(parent.querySelectorAll(selector)).filter(isFileInput);
+          if (matches.length === 1) {
+            return { el: matches[0], mode: 'associatedInput' };
+          }
+          if (matches.length > 1) break;
+        }
+        return null;
+      }`;
+
       const probe = await this.transport
         .send<{
-          result?: { value?: { isSelf: boolean; hasNestedFileInput: boolean } };
+          result?: {
+            value?: {
+              mode?: 'direct' | 'associatedInput' | 'none';
+              multiple?: boolean;
+              isSelf?: boolean;
+              hasNestedFileInput?: boolean;
+            };
+          };
         }>(
           tabId,
           'Runtime.callFunctionOn',
           {
             objectId,
             functionDeclaration: `function() {
-              const isFileInput = (el) =>
-                el instanceof HTMLInputElement &&
-                String(el.type || '').toLowerCase() === 'file' &&
-                !el.disabled &&
-                !el.hasAttribute('webkitdirectory');
-              if (isFileInput(this)) return { isSelf: true, hasNestedFileInput: false };
-              const nested =
-                this.querySelector &&
-                this.querySelector('input[type="file" i]:enabled:not([webkitdirectory])');
-              return { isSelf: false, hasNestedFileInput: Boolean(nested) };
+              const found = (${resolveFileInputDecl}).call(this);
+              if (!found) return { mode: 'none', multiple: false };
+              return { mode: found.mode, multiple: Boolean(found.el.multiple) };
             }`,
             returnByValue: true,
           },
@@ -1018,54 +1933,234 @@ export class BrowserCoreEngine {
         .catch(() => undefined);
 
       const probeVal = probe?.result?.value;
-      if (probeVal && !probeVal.isSelf && !probeVal.hasNestedFileInput) {
-        return {
-          kind: 'actionRefused',
-          action: 'upload',
-          tabId,
-          reason: 'not_file_input',
-          message: `Element ${options.ref} is not an enabled <input type="file">.`,
-        };
-      }
+      const detectedMode =
+        probeVal?.mode ??
+        (probeVal?.isSelf
+          ? 'direct'
+          : probeVal?.hasNestedFileInput
+            ? 'associatedInput'
+            : undefined);
 
-      if (probeVal?.hasNestedFileInput && !probeVal.isSelf) {
-        const nestedObj = await this.transport
-          .send<{ result?: { objectId?: string } }>(
+      if (detectedMode === 'direct' || detectedMode === 'associatedInput') {
+        if (options.files.length > 1 && probeVal?.multiple === false) {
+          return {
+            kind: 'actionRefused',
+            action: 'upload',
             tabId,
-            'Runtime.callFunctionOn',
-            {
-              objectId,
-              functionDeclaration: `function() {
-                return this.querySelector('input[type="file" i]:enabled:not([webkitdirectory])');
-              }`,
-              returnByValue: false,
-            },
+            reason: 'single_file_input',
+            message: `Element ${options.ref} only accepts a single file, but ${options.files.length} files were provided.`,
+          };
+        }
+
+        if (detectedMode === 'associatedInput') {
+          const assocObj = await this.transport
+            .send<{ result?: { objectId?: string } }>(
+              tabId,
+              'Runtime.callFunctionOn',
+              {
+                objectId,
+                functionDeclaration: `function() {
+                  const found = (${resolveFileInputDecl}).call(this);
+                  return found ? found.el : null;
+                }`,
+                returnByValue: false,
+              },
+              entry.sessionId,
+            )
+            .catch(() => undefined);
+          const childObjectId = assocObj?.result?.objectId;
+          if (!childObjectId) {
+            return {
+              kind: 'actionRefused',
+              action: 'upload',
+              tabId,
+              reason: 'not_file_input',
+              message: `Failed to resolve associated file input for ${options.ref}.`,
+            };
+          }
+          await this.transport.send(
+            tabId,
+            'DOM.setFileInputFiles',
+            { objectId: childObjectId, files: options.files },
             entry.sessionId,
-          )
-          .catch(() => undefined);
-        const childObjectId = nestedObj?.result?.objectId;
-        if (!childObjectId) {
+          );
+        } else {
+          await this.transport.send(
+            tabId,
+            'DOM.setFileInputFiles',
+            { backendNodeId: entry.backendNodeId, files: options.files },
+            entry.sessionId,
+          );
+        }
+      } else {
+        // File chooser fallback:
+        // intercept native file chooser dialog, click the button, and populate backendNodeId.
+        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+        if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
           return {
             kind: 'actionRefused',
             action: 'upload',
             tabId,
             reason: 'not_file_input',
-            message: `Failed to resolve nested file input inside ${options.ref}.`,
+            message: `Element ${options.ref} is not an enabled <input type="file"> and cannot be clicked to open a file chooser.`,
           };
         }
-        await this.transport.send(
-          tabId,
-          'DOM.setFileInputFiles',
-          { objectId: childObjectId, files: options.files },
-          entry.sessionId,
+
+        let resolveChooser!: (
+          payload: { backendNodeId?: number; mode?: string } | null,
+        ) => void;
+        const chooserPromise = new Promise<{ backendNodeId?: number; mode?: string } | null>(
+          (resolve) => {
+            resolveChooser = resolve;
+          },
         );
-      } else {
-        await this.transport.send(
-          tabId,
-          'DOM.setFileInputFiles',
-          { backendNodeId: entry.backendNodeId, files: options.files },
-          entry.sessionId,
-        );
+        const timer = setTimeout(() => resolveChooser(null), 3000);
+        const unsubscribe = this.transport.onEvent((ev) => {
+          if (
+            ev.tabId === tabId &&
+            ev.method === 'Page.fileChooserOpened' &&
+            (ev.sessionId ?? undefined) === (entry.sessionId ?? undefined)
+          ) {
+            clearTimeout(timer);
+            resolveChooser(
+              (ev.params as { backendNodeId?: number; mode?: string } | undefined) ?? {},
+            );
+          }
+        });
+
+        try {
+          await this.transport.send(
+            tabId,
+            'Page.setInterceptFileChooserDialog',
+            { enabled: true },
+            entry.sessionId,
+          );
+          const targetPoint = { x: resolved.x, y: resolved.y };
+          const from = this.lastPointerByTab.get(tabId) ?? {
+            x: Math.max(0, targetPoint.x - 120),
+            y: Math.max(0, targetPoint.y - 80),
+          };
+          const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+            motionProfile: 'instant',
+            sessionId: entry.sessionId,
+          });
+          this.lastPointerByTab.set(tabId, landed);
+
+          const chooser = await chooserPromise;
+          if (!chooser?.backendNodeId) {
+            // Drag-and-drop fallback:
+            // create a detached <input type="file" multiple>, populate via CDP, and dispatch DragEvents.
+            let dropped = false;
+            let carrierObjectId: string | undefined;
+            try {
+              const carrierEval = await this.transport
+                .send<{ result?: { objectId?: string } }>(
+                  tabId,
+                  'Runtime.evaluate',
+                  {
+                    expression: `(() => {
+                      const inp = document.createElement('input');
+                      inp.type = 'file';
+                      inp.multiple = true;
+                      return inp;
+                    })()`,
+                    returnByValue: false,
+                  },
+                  entry.sessionId,
+                )
+                .catch(() => undefined);
+              carrierObjectId = carrierEval?.result?.objectId;
+              if (carrierObjectId) {
+                await this.transport.send(
+                  tabId,
+                  'DOM.setFileInputFiles',
+                  { objectId: carrierObjectId, files: options.files },
+                  entry.sessionId,
+                );
+                const dropRes = await this.transport
+                  .send<{ result?: { value?: { status?: string; count?: number } } }>(
+                    tabId,
+                    'Runtime.callFunctionOn',
+                    {
+                      objectId,
+                      functionDeclaration: `function(carrier) {
+                        const target = this;
+                        if (!(target instanceof Element) || !target.isConnected) {
+                          return { status: 'not_connected', count: 0 };
+                        }
+                        if (!(carrier instanceof HTMLInputElement) || !carrier.files || carrier.files.length === 0) {
+                          return { status: 'no_files', count: 0 };
+                        }
+                        const transfer = new DataTransfer();
+                        for (const file of carrier.files) transfer.items.add(file);
+                        for (const type of ['dragenter', 'dragover', 'drop']) {
+                          target.dispatchEvent(new DragEvent(type, {
+                            bubbles: true,
+                            cancelable: true,
+                            dataTransfer: transfer,
+                          }));
+                        }
+                        return { status: 'dropped', count: carrier.files.length };
+                      }`,
+                      arguments: [{ objectId: carrierObjectId }],
+                      returnByValue: true,
+                    },
+                    entry.sessionId,
+                  )
+                  .catch(() => undefined);
+                dropped = dropRes?.result?.value?.status === 'dropped';
+              }
+            } finally {
+              if (carrierObjectId) {
+                await this.transport
+                  .send(
+                    tabId,
+                    'Runtime.releaseObject',
+                    { objectId: carrierObjectId },
+                    entry.sessionId,
+                  )
+                  .catch(() => {});
+              }
+            }
+
+            if (!dropped) {
+              return {
+                kind: 'actionRefused',
+                action: 'upload',
+                tabId,
+                reason: 'not_file_input',
+                message: `Element ${options.ref} is not an enabled <input type="file">, did not open a file chooser, and could not accept a file drop.`,
+              };
+            }
+          } else {
+            if (options.files.length > 1 && chooser.mode !== 'selectMultiple') {
+              return {
+                kind: 'actionRefused',
+                action: 'upload',
+                tabId,
+                reason: 'single_file_input',
+                message: `File chooser for ${options.ref} only accepts a single file, but ${options.files.length} files were provided.`,
+              };
+            }
+            await this.transport.send(
+              tabId,
+              'DOM.setFileInputFiles',
+              { backendNodeId: chooser.backendNodeId, files: options.files },
+              entry.sessionId,
+            );
+          }
+        } finally {
+          clearTimeout(timer);
+          unsubscribe();
+          await this.transport
+            .send(
+              tabId,
+              'Page.setInterceptFileChooserDialog',
+              { enabled: false },
+              entry.sessionId,
+            )
+            .catch(() => undefined);
+        }
       }
 
       await sleep(150);
@@ -1200,6 +2295,14 @@ export class BrowserCoreEngine {
       ref: refEntry,
       redactPasswords: options.redactPasswords,
     });
+  }
+
+  async capturePdf(
+    tabId: number,
+    options: PdfCaptureOptions = {},
+  ): Promise<PdfCaptureResult> {
+    await this.ensureAttached(tabId);
+    return capturePdf(this.transport, tabId, options);
   }
 
   async runProgram(

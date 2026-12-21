@@ -91,6 +91,10 @@ export type SelectRefusedReason =
   | 'option_ambiguous'
   | 'unreachable';
 
+export type ElementReadKind = 'text' | 'html' | 'value' | 'checked' | 'attribute';
+
+export type PageReadKind = 'text' | 'html';
+
 export type ReceiptKind =
   | 'finished'
   | 'actionRefused'
@@ -118,6 +122,11 @@ export interface TypedReceipt {
   openedNewTab?: boolean;
   userActionRequired?: boolean;
   nativeDialog?: NativeDialogInfo;
+  suggestedFilename?: string;
+  downloadUrl?: string;
+  bytes?: number;
+  outputPath?: string;
+  truncated?: boolean;
   observation?: ObservationResult;
 }
 
@@ -167,11 +176,33 @@ export type ProgramStep =
       y?: number;
       button?: MouseButton;
       clickCount?: number;
+      holdMs?: number;
+      motionProfile?: PointerMotionProfile;
+    }
+  | {
+      kind: 'hover';
+      ref?: ElementRef;
+      x?: number;
+      y?: number;
+      motionProfile?: PointerMotionProfile;
+    }
+  | {
+      kind: 'drag';
+      fromRef?: ElementRef;
+      toRef?: ElementRef;
+      fromX?: number;
+      fromY?: number;
+      toX?: number;
+      toY?: number;
+      points?: Array<{ x: number; y: number }>;
+      button?: MouseButton;
       motionProfile?: PointerMotionProfile;
     }
   | {
       kind: 'fill';
-      ref: ElementRef;
+      ref?: ElementRef;
+      x?: number;
+      y?: number;
       value: string;
       clear?: boolean;
       submit?: boolean;
@@ -191,7 +222,27 @@ export type ProgramStep =
       kind: 'scroll';
       direction?: 'up' | 'down' | 'left' | 'right';
       pixels?: number;
+      edge?: 'top' | 'bottom';
       ref?: ElementRef;
+      x?: number;
+      y?: number;
+    }
+  | {
+      kind: 'check';
+      ref: ElementRef;
+      checked: boolean;
+    }
+  | {
+      kind: 'read';
+      ref?: ElementRef;
+      readKind?: ElementReadKind;
+      attribute?: string;
+      maxChars?: number;
+    }
+  | {
+      kind: 'navigate';
+      url?: string;
+      history?: 'back' | 'forward' | 'reload';
     }
   | {
       kind: 'wait';

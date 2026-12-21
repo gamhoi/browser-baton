@@ -137,3 +137,31 @@ export async function captureScreenshot(
     }
   }
 }
+
+export interface PdfCaptureOptions {
+  printBackground?: boolean;
+  preferCssPageSize?: boolean;
+}
+
+export interface PdfCaptureResult {
+  base64: string;
+  mimeType: 'application/pdf';
+  bytes: number;
+}
+
+export async function capturePdf(
+  transport: CdpTransport,
+  tabId: number,
+  options: PdfCaptureOptions = {},
+): Promise<PdfCaptureResult> {
+  const res = await transport.send<{ data: string }>(tabId, 'Page.printToPDF', {
+    printBackground: options.printBackground ?? true,
+    preferCSSPageSize: options.preferCssPageSize ?? false,
+  });
+  return {
+    base64: res.data,
+    mimeType: 'application/pdf',
+    bytes: Buffer.from(res.data, 'base64').byteLength,
+  };
+}
+

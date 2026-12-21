@@ -11,6 +11,9 @@ function createEngineMockTransport(opts: {
   navDelayMs?: number;
   blankTargetClick?: boolean;
   clickStateSignatures?: string[];
+  uploadProbeMode?: 'direct' | 'associatedInput' | 'none';
+  uploadMultiple?: boolean;
+  emitFileChooserOnClick?: { backendNodeId: number; mode?: string };
 }) {
   const hostCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
@@ -162,11 +165,23 @@ function createEngineMockTransport(opts: {
           } as never;
         }
         if (fn.includes('HTMLInputElement')) {
+          const mode = opts.uploadProbeMode ?? 'direct';
+          if (params?.returnByValue === false) {
+            return { result: { objectId: 'obj-assoc-file' } } as never;
+          }
           return {
-            result: { value: { isSelf: true, hasNestedFileInput: false } },
+            result: {
+              value: {
+                mode,
+                multiple: opts.uploadMultiple ?? true,
+              },
+            },
           } as never;
         }
         return { result: { value: { value: 'Alice', contentEditable: false } } } as never;
+      }
+      if (method === 'Page.setInterceptFileChooserDialog') {
+        return {} as never;
       }
       if (method === 'DOM.setFileInputFiles') {
         return {} as never;
@@ -174,6 +189,15 @@ function createEngineMockTransport(opts: {
       if (method === 'Input.dispatchMouseEvent') {
         if (params?.type === 'mouseReleased' && !clicked) {
           clicked = true;
+          if (opts.emitFileChooserOnClick) {
+            const chooser = opts.emitFileChooserOnClick;
+            setTimeout(() => {
+              emitCdpEvent(1, 'Page.fileChooserOpened', {
+                backendNodeId: chooser.backendNodeId,
+                mode: chooser.mode ?? 'selectSingle',
+              });
+            }, 20);
+          }
           if (opts.urlAfterClick) {
             currentUrl = opts.urlAfterClick;
           }
@@ -479,4 +503,440 @@ test('FedCm.dialogShown surfaces nativeDialog signal in observe and userActionRe
     obsCleared.signals.some((s) => s.kind === 'nativeDialog'),
     false,
   );
+});
+
+test('click snapshot tracks checked and aria toggle attributes so custom checkbox clicks report changed: true', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({
+    clickStateSignatures: ['FORM:cb1::checkbox::0::::|0', 'FORM:cb1::checkbox::1:true:::|1'],
+  });
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const res = await engine.click(1, { ref: 'e1', motionProfile: 'instant' });
+  assert.equal(res.kind, 'finished');
+  assert.equal(res.changed, true);
+  assert.equal(res.userActionRequired, undefined);
+
+  const stateProbe = cdpCalls.find(
+    (c) =>
+      c.method === 'Runtime.evaluate' &&
+      String(c.params?.expression ?? '').includes('__batonClickState'),
+  );
+  const expr = String(stateProbe?.params?.expression ?? '');
+  assert.match(expr, /aria-checked/);
+  assert.match(expr, /input:checked/);
+});
+
+test('uploadFiles supports associatedInput mode via ancestor/sibling hidden file input', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({
+    uploadProbeMode: 'associatedInput',
+    uploadMultiple: true,
+  });
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const res = await engine.uploadFiles(1, {
+    ref: 'e1',
+    files: ['/tmp/demo.zip'],
+  });
+  assert.equal(res.kind, 'finished');
+  assert.equal(res.changed, true);
+  const uploadCall = cdpCalls.find((c) => c.method === 'DOM.setFileInputFiles');
+  assert.deepEqual(uploadCall?.params, {
+    objectId: 'obj-assoc-file',
+    files: ['/tmp/demo.zip'],
+  });
+});
+
+test('uploadFiles falls back to Page.setInterceptFileChooserDialog chooser mode when no static file input is found', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({
+    uploadProbeMode: 'none',
+    emitFileChooserOnClick: { backendNodeId: 777, mode: 'selectSingle' },
+  });
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const res = await engine.uploadFiles(1, {
+    ref: 'e1',
+    files: ['/tmp/logo.png'],
+  });
+  assert.equal(res.kind, 'finished');
+  assert.equal(res.changed, true);
+
+  const interceptCalls = cdpCalls.filter(
+    (c) => c.method === 'Page.setInterceptFileChooserDialog',
+  );
+  assert.equal(interceptCalls.length, 2);
+  assert.equal(interceptCalls[0]?.params?.enabled, true);
+  assert.equal(interceptCalls[1]?.params?.enabled, false);
+
+  const uploadCall = cdpCalls.find((c) => c.method === 'DOM.setFileInputFiles');
+  assert.deepEqual(uploadCall?.params, {
+    backendNodeId: 777,
+    files: ['/tmp/logo.png'],
+  });
+});
+
+test('drag dispatches mousePressed -> mouseMoved (with buttons=1) -> mouseReleased', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({});
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const res = await engine.drag(1, {
+    fromX: 100,
+    fromY: 120,
+    toX: 300,
+    toY: 220,
+    motionProfile: 'instant',
+  });
+  assert.equal(res.kind, 'finished');
+  assert.equal(res.action, 'drag');
+  assert.equal(res.changed, true);
+
+  const mouseEvents = cdpCalls.filter((c) => c.method === 'Input.dispatchMouseEvent');
+  const pressedIdx = mouseEvents.findIndex((c) => c.params?.type === 'mousePressed');
+  const releasedIdx = mouseEvents.findIndex((c) => c.params?.type === 'mouseReleased');
+  assert.ok(pressedIdx >= 0);
+  assert.ok(releasedIdx > pressedIdx + 1);
+  assert.equal(mouseEvents[pressedIdx]?.params?.buttons, 1);
+  assert.equal(mouseEvents[releasedIdx]?.params?.buttons, 0);
+
+  const dragMoves = mouseEvents.slice(pressedIdx + 1, releasedIdx);
+  assert.ok(dragMoves.length >= 2);
+  for (const mv of dragMoves) {
+    assert.equal(mv.params?.type, 'mouseMoved');
+    assert.equal(mv.params?.buttons, 1);
+  }
+  assert.equal(dragMoves[dragMoves.length - 1]?.params?.x, 300);
+  assert.equal(dragMoves[dragMoves.length - 1]?.params?.y, 220);
+});
+
+test('drag supports multi-point polyline paths', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({});
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const res = await engine.drag(1, {
+    points: [
+      { x: 50, y: 50 },
+      { x: 150, y: 50 },
+      { x: 150, y: 150 },
+    ],
+    motionProfile: 'instant',
+  });
+  assert.equal(res.kind, 'finished');
+  assert.equal(res.observedValue, '50,50->150,150');
+
+  const released = cdpCalls
+    .filter((c) => c.method === 'Input.dispatchMouseEvent')
+    .find((c) => c.params?.type === 'mouseReleased');
+  assert.equal(released?.params?.x, 150);
+  assert.equal(released?.params?.y, 150);
+});
+
+test('hover dispatches mouseMoved without pressing mouse button', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({});
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const resRef = await engine.hover(1, { ref: 'e1', motionProfile: 'instant' });
+  assert.equal(resRef.kind, 'finished');
+  assert.equal(resRef.action, 'hover');
+
+  const resCoord = await engine.hover(1, { x: 420, y: 260, motionProfile: 'instant' });
+  assert.equal(resCoord.kind, 'finished');
+  assert.equal(resCoord.observedValue, '420,260');
+
+  const mouseEvents = cdpCalls.filter((c) => c.method === 'Input.dispatchMouseEvent');
+  assert.ok(mouseEvents.length >= 2);
+  assert.equal(
+    mouseEvents.some((c) => c.params?.type === 'mousePressed'),
+    false,
+  );
+});
+
+test('fill supports focused canvas typing without ref and fillAt coordinates', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({});
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const resFocused = await engine.fill(1, { value: 'API Gateway' });
+  assert.equal(resFocused.kind, 'finished');
+  assert.equal(resFocused.observedValue, 'API Gateway');
+  assert.ok(
+    cdpCalls.some(
+      (c) => c.method === 'Input.insertText' && c.params?.text === 'API Gateway',
+    ),
+  );
+
+  const beforeLen = cdpCalls.length;
+  const resAt = await engine.fill(1, { x: 200, y: 180, value: 'Database' });
+  assert.equal(resAt.kind, 'finished');
+  const slice = cdpCalls.slice(beforeLen);
+  assert.ok(
+    slice.some(
+      (c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed',
+    ),
+  );
+  assert.ok(
+    slice.some(
+      (c) => c.method === 'Input.insertText' && c.params?.text === 'Database',
+    ),
+  );
+});
+
+test('read supports page text/html and element text/value/checked/attribute with truncation', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('outerHTML')) {
+        return { result: { value: '<html><body>Hello World</body></html>' } } as never;
+      }
+      if (expr.includes('innerText')) {
+        return { result: { value: 'Hello World from page body' } } as never;
+      }
+    }
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('readKind')) {
+      const args = (params?.arguments as Array<{ value?: string }> | undefined) ?? [];
+      const readKind = args[0]?.value;
+      if (readKind === 'value') return { result: { value: 'alice@example.com' } } as never;
+      if (readKind === 'checked') return { result: { value: 'true' } } as never;
+      if (readKind === 'attribute') return { result: { value: `attr:${args[1]?.value}` } } as never;
+      return { result: { value: 'Element text content' } } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const pageText = await engine.read(1, { kind: 'text', maxChars: 11 });
+  assert.equal(pageText.kind, 'finished');
+  assert.equal(pageText.observedValue, 'Hello World');
+  assert.equal(pageText.truncated, true);
+
+  const pageHtml = await engine.read(1, { kind: 'html' });
+  assert.equal(pageHtml.observedValue, '<html><body>Hello World</body></html>');
+  assert.equal(pageHtml.truncated, false);
+
+  const elVal = await engine.read(1, { ref: 'e1', kind: 'value' });
+  assert.equal(elVal.observedValue, 'alice@example.com');
+
+  const elChecked = await engine.read(1, { ref: 'e1', kind: 'checked' });
+  assert.equal(elChecked.observedValue, 'true');
+
+  const elAttr = await engine.read(1, { ref: 'e1', kind: 'attribute', attribute: 'href' });
+  assert.equal(elAttr.observedValue, 'attr:href');
+});
+
+test('check is idempotent when already matching, toggles when differing, and refuses non-checkable', async () => {
+  let state: { checkable: boolean; checked: boolean; disabled: boolean } = {
+    checkable: true,
+    checked: true,
+    disabled: false,
+  };
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('checkableRoles')) {
+      return { result: { value: { ...state } } } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      state = { ...state, checked: !state.checked };
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const already = await engine.check(1, { ref: 'e1', checked: true, observeAfter: false });
+  assert.equal(already.kind, 'finished');
+  assert.equal(already.changed, false);
+  assert.equal(already.alreadyApplied, true);
+  assert.equal(already.observedValue, 'true');
+  assert.equal(
+    base.cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent'),
+    false,
+  );
+
+  const toggled = await engine.check(1, { ref: 'e1', checked: false, observeAfter: false });
+  assert.equal(toggled.kind, 'finished');
+  assert.equal(toggled.changed, true);
+  assert.equal(toggled.alreadyApplied, false);
+  assert.equal(toggled.observedValue, 'false');
+
+  state = { checkable: false, checked: false, disabled: false };
+  const refused = await engine.check(1, { ref: 'e1', checked: true, observeAfter: false });
+  assert.equal(refused.kind, 'actionRefused');
+  assert.equal(refused.reason, 'not_checkable');
+});
+
+test('capturePdf calls Page.printToPDF and returns base64 and byte length', async () => {
+  const pdfPayload = Buffer.from('%PDF-1.4 test content').toString('base64');
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Page.printToPDF') {
+      base.cdpCalls.push({ method, params });
+      return { data: pdfPayload } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  const res = await engine.capturePdf(1, { printBackground: false, preferCssPageSize: true });
+  assert.equal(res.mimeType, 'application/pdf');
+  assert.equal(res.base64, pdfPayload);
+  assert.equal(res.bytes, Buffer.from('%PDF-1.4 test content').byteLength);
+
+  const call = base.cdpCalls.find((c) => c.method === 'Page.printToPDF');
+  assert.ok(call);
+  assert.equal(call.params?.printBackground, false);
+  assert.equal(call.params?.preferCSSPageSize, true);
+});
+
+test('download captures Page.downloadWillBegin data URL and times out with no_download', async () => {
+  const dataUrl = `data:text/plain;base64,${Buffer.from('hello file').toString('base64')}`;
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('__batonDlResult')) {
+      return { result: { value: null } } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      setTimeout(() => {
+        base.emitCdpEvent(1, 'Page.downloadWillBegin', {
+          url: dataUrl,
+          suggestedFilename: 'report.txt',
+        });
+      }, 20);
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const dl = await engine.download(1, { ref: 'e1', timeoutMs: 2000 });
+  assert.equal(dl.receipt.kind, 'finished');
+  assert.equal(dl.suggestedFilename, 'report.txt');
+  assert.equal(Buffer.from(dl.base64 ?? '', 'base64').toString('utf8'), 'hello file');
+  assert.equal(dl.receipt.bytes, Buffer.from('hello file').byteLength);
+
+  const base2 = createEngineMockTransport({});
+  const origSend2 = base2.transport.send.bind(base2.transport);
+  base2.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('__batonDlResult')) {
+      return { result: { value: null } } as never;
+    }
+    return origSend2(tabId, method, params, sessionId);
+  };
+  const engine2 = new BrowserCoreEngine(base2.transport);
+  await engine2.observe(1);
+  const timedOut = await engine2.download(1, { ref: 'e1', timeoutMs: 180 });
+  assert.equal(timedOut.receipt.kind, 'failed');
+  assert.equal(timedOut.receipt.reason, 'no_download');
+});
+
+test('uploadFiles falls back to DragEvent drop-carrier when no file input or chooser exists', async () => {
+  const base = createEngineMockTransport({ uploadProbeMode: 'none' });
+  const origSend = base.transport.send.bind(base.transport);
+  let releasedCarrier = false;
+  let dispatchedDrop = false;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes("createElement('input')")) {
+      return { result: { objectId: 'obj-carrier-1' } } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('DataTransfer')) {
+      dispatchedDrop = true;
+      return { result: { value: { status: 'dropped', count: 1 } } } as never;
+    }
+    if (method === 'Runtime.releaseObject' && params?.objectId === 'obj-carrier-1') {
+      releasedCarrier = true;
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.uploadFiles(1, {
+    ref: 'e1',
+    files: ['/tmp/diagram.png'],
+    observeAfter: false,
+  });
+  assert.equal(res.kind, 'finished');
+  assert.equal(dispatchedDrop, true);
+  assert.equal(releasedCarrier, true);
+  assert.ok(
+    base.cdpCalls.some(
+      (c) =>
+        c.method === 'DOM.setFileInputFiles' &&
+        c.params?.objectId === 'obj-carrier-1',
+    ),
+  );
+});
+
+test('scroll supports edge top and bottom jumps', async () => {
+  const { transport, cdpCalls } = createEngineMockTransport({});
+  const engine = new BrowserCoreEngine(transport);
+  await engine.observe(1);
+
+  const topRes = await engine.scroll(1, { edge: 'top', observeAfter: false });
+  assert.equal(topRes.kind, 'finished');
+  const bottomRes = await engine.scroll(1, { edge: 'bottom', observeAfter: false });
+  assert.equal(bottomRes.kind, 'finished');
+
+  assert.ok(
+    cdpCalls.some(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params?.expression ?? '').includes('top: 0'),
+    ),
+  );
+  assert.ok(
+    cdpCalls.some(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params?.expression ?? '').includes('scrollHeight'),
+    ),
+  );
+});
+
+test('runProgram executes check, read, and navigate steps', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('checkableRoles')) {
+      return { result: { value: { checkable: true, checked: true, disabled: false } } } as never;
+    }
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('innerText')) {
+      return { result: { value: 'Program body text' } } as never;
+    }
+    if (method === 'Page.navigate') {
+      base.cdpCalls.push({ method, params });
+      return { frameId: 'main' } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  const res = await engine.runProgram(1, [
+    { kind: 'check', ref: 'e1', checked: true },
+    { kind: 'read', readKind: 'text', maxChars: 12 },
+    { kind: 'navigate', url: 'https://app.example.com/next' },
+  ]);
+
+  assert.equal(res.endedBy, 'completed');
+  assert.equal(res.completedSteps, 3);
+  assert.equal(res.stepReceipts[0]?.alreadyApplied, true);
+  assert.equal(res.stepReceipts[1]?.observedValue, 'Program body');
+  assert.equal(res.stepReceipts[2]?.action, 'navigate');
 });

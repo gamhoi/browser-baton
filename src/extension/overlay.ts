@@ -514,7 +514,6 @@ declare global {
         if (!e.isTrusted || e.key !== 'Escape') return;
         if (
           mounted.mode !== 'agent_idle' &&
-          mounted.mode !== 'agent_acting' &&
           mounted.mode !== 'approval_required'
         ) {
           return;

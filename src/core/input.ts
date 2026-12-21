@@ -69,6 +69,7 @@ export async function clickAtPoint(
   options: {
     button?: MouseButton;
     clickCount?: number;
+    holdMs?: number;
     motionProfile?: PointerMotionProfile;
     sessionId?: string;
   } = {},
@@ -76,6 +77,12 @@ export async function clickAtPoint(
   const button = options.button ?? 'left';
   const clickCount = options.clickCount ?? 1;
   const profile = options.motionProfile ?? 'natural';
+  const holdMs =
+    options.holdMs !== undefined
+      ? Math.max(0, Math.min(15_000, Math.round(options.holdMs)))
+      : profile === 'instant'
+        ? 10
+        : 35;
   const path = generatePointerPath(fromPoint, target, profile);
 
   const overlaySteps: OverlayPointerStep[] = path.map((pt) => ({
@@ -121,7 +128,7 @@ export async function clickAtPoint(
       },
       options.sessionId,
     );
-    await sleep(profile === 'instant' ? 10 : 35);
+    await sleep(holdMs);
     await transport.send(
       tabId,
       'Input.dispatchMouseEvent',
@@ -138,6 +145,195 @@ export async function clickAtPoint(
   }
 
   return { x: target.x, y: target.y };
+}
+
+function mouseButtonMask(button: MouseButton): number {
+  if (button === 'right') return 2;
+  if (button === 'middle') return 4;
+  return 1;
+}
+
+export async function hoverAtPoint(
+  transport: CdpTransport,
+  tabId: number,
+  target: Point,
+  fromPoint: Point,
+  options: {
+    motionProfile?: PointerMotionProfile;
+    sessionId?: string;
+  } = {},
+): Promise<Point> {
+  const profile = options.motionProfile ?? 'natural';
+  const path = generatePointerPath(fromPoint, target, profile);
+
+  const overlaySteps: OverlayPointerStep[] = path.map((pt) => ({
+    kind: 'move',
+    x: pt.x,
+    y: pt.y,
+  }));
+  void transport
+    .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
+    .catch(() => {});
+
+  for (const pt of path) {
+    await transport.send(
+      tabId,
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mouseMoved',
+        x: pt.x,
+        y: pt.y,
+        button: 'none',
+        buttons: 0,
+      },
+      options.sessionId,
+    );
+    if (profile !== 'instant') {
+      await sleep(profile === 'subtle' ? 6 : 12);
+    }
+  }
+
+  return { x: Math.round(target.x), y: Math.round(target.y) };
+}
+
+function interpolateSegment(
+  from: Point,
+  to: Point,
+  profile: PointerMotionProfile,
+): Point[] {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  const steps =
+    profile === 'instant'
+      ? 2
+      : profile === 'subtle'
+        ? Math.min(10, Math.max(4, Math.round(dist / 40)))
+        : Math.min(20, Math.max(6, Math.round(dist / 22)));
+  const pts: Point[] = [];
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    pts.push({
+      x: Math.round(from.x + (to.x - from.x) * t),
+      y: Math.round(from.y + (to.y - from.y) * t),
+    });
+  }
+  return pts;
+}
+
+export async function dragPointerPath(
+  transport: CdpTransport,
+  tabId: number,
+  waypoints: Point[],
+  fromPoint: Point,
+  options: {
+    button?: MouseButton;
+    motionProfile?: PointerMotionProfile;
+    stepDelayMs?: number;
+    sessionId?: string;
+  } = {},
+): Promise<Point> {
+  if (waypoints.length < 2) {
+    throw new Error('dragPointerPath requires at least 2 waypoints.');
+  }
+  const button = options.button ?? 'left';
+  const buttons = mouseButtonMask(button);
+  const profile = options.motionProfile ?? 'natural';
+  const stepDelayMs =
+    options.stepDelayMs ?? (profile === 'instant' ? 0 : profile === 'subtle' ? 8 : 14);
+
+  const startPt = { x: Math.round(waypoints[0].x), y: Math.round(waypoints[0].y) };
+  const approachPath = generatePointerPath(fromPoint, startPt, profile);
+  const dragPoints: Point[] = [];
+  for (let i = 0; i < waypoints.length - 1; i++) {
+    const seg = interpolateSegment(waypoints[i], waypoints[i + 1], profile);
+    dragPoints.push(...seg);
+  }
+  const endPt = dragPoints[dragPoints.length - 1] ?? {
+    x: Math.round(waypoints[waypoints.length - 1].x),
+    y: Math.round(waypoints[waypoints.length - 1].y),
+  };
+
+  const overlaySteps: OverlayPointerStep[] = [
+    ...approachPath.map((pt) => ({ kind: 'move' as const, x: pt.x, y: pt.y })),
+    { kind: 'down', x: startPt.x, y: startPt.y },
+    ...dragPoints.map((pt) => ({ kind: 'move' as const, x: pt.x, y: pt.y })),
+    { kind: 'up', x: endPt.x, y: endPt.y },
+  ];
+  void transport
+    .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
+    .catch(() => {});
+
+  // 1. Move to start point without pressing
+  for (const pt of approachPath) {
+    await transport.send(
+      tabId,
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mouseMoved',
+        x: pt.x,
+        y: pt.y,
+        button: 'none',
+        buttons: 0,
+      },
+      options.sessionId,
+    );
+    if (profile !== 'instant') {
+      await sleep(profile === 'subtle' ? 6 : 10);
+    }
+  }
+
+  // 2. Press button down, drag across all interpolated points, always release in finally
+  let lastPoint = startPt;
+  await transport.send(
+    tabId,
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mousePressed',
+      x: startPt.x,
+      y: startPt.y,
+      button,
+      buttons,
+      clickCount: 1,
+    },
+    options.sessionId,
+  );
+  try {
+    if (profile !== 'instant') await sleep(20);
+    for (const pt of dragPoints) {
+      await transport.send(
+        tabId,
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseMoved',
+          x: pt.x,
+          y: pt.y,
+          button,
+          buttons,
+        },
+        options.sessionId,
+      );
+      lastPoint = pt;
+      if (stepDelayMs > 0) await sleep(stepDelayMs);
+    }
+    if (profile !== 'instant') await sleep(20);
+  } finally {
+    await transport
+      .send(
+        tabId,
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseReleased',
+          x: lastPoint.x,
+          y: lastPoint.y,
+          button,
+          buttons: 0,
+          clickCount: 1,
+        },
+        options.sessionId,
+      )
+      .catch(() => {});
+  }
+
+  return lastPoint;
 }
 
 const NAMED_KEY_MAP: Record<
@@ -453,10 +649,23 @@ export async function scrollView(
   options: {
     direction?: 'up' | 'down' | 'left' | 'right';
     pixels?: number;
+    edge?: 'top' | 'bottom';
     x?: number;
     y?: number;
   },
 ): Promise<void> {
+  if (options.edge === 'top' || options.edge === 'bottom') {
+    const expr =
+      options.edge === 'top'
+        ? `window.scrollTo({ top: 0, behavior: 'instant' })`
+        : `window.scrollTo({ top: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0), behavior: 'instant' })`;
+    await transport.send(tabId, 'Runtime.evaluate', {
+      expression: expr,
+      returnByValue: true,
+    });
+    return;
+  }
+
   const dir = options.direction ?? 'down';
   const px = options.pixels ?? 480;
   let deltaX = 0;
