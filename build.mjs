@@ -21,7 +21,6 @@ async function main() {
       bundle: true,
       packages: 'external',
       target: 'node20',
-      sourcemap: true,
       banner: { js: '#!/usr/bin/env node' },
     }),
     esbuild.build({
@@ -32,7 +31,6 @@ async function main() {
       bundle: true,
       packages: 'external',
       target: 'node20',
-      sourcemap: true,
       banner: { js: '#!/usr/bin/env node' },
     }),
     esbuild.build({
@@ -42,7 +40,6 @@ async function main() {
       format: 'esm',
       bundle: true,
       target: 'chrome120',
-      sourcemap: true,
     }),
     esbuild.build({
       entryPoints: [path.join(root, 'src/extension/overlay.ts')],

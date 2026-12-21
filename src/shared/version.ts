@@ -1,1 +1,1 @@
-export const SERVER_VERSION = '0.5.5';
+export const SERVER_VERSION = '0.5.6';
