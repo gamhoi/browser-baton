@@ -52,6 +52,62 @@ export interface RefEntry {
   generation: number;
 }
 
+export type ObserveTreeMode = 'interactive' | 'full';
+
+export type ObserveMode = 'interactive' | 'full' | 'delta' | 'none';
+
+export interface ObservationDeltaSummary {
+  added: number;
+  changed: number;
+  removed: number;
+  unchanged: boolean;
+}
+
+export interface ConsoleEntry {
+  seq: number;
+  type: 'log' | 'info' | 'warning' | 'error' | 'debug' | 'uncaught';
+  text: string;
+  location?: string;
+  timestamp: number;
+}
+
+export interface NetworkEntrySummary {
+  id: number;
+  method: string;
+  url: string;
+  resourceType: string;
+  status?: number;
+  statusText?: string;
+  failed?: string;
+  durationMs?: number;
+  bytes?: number;
+  timestamp: number;
+}
+
+export interface NetworkEntryDetail extends NetworkEntrySummary {
+  requestHeaders: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  postData?: string;
+  mimeType?: string;
+  body?: string;
+  bodyTruncated?: boolean;
+  bodyNote?: string;
+}
+
+export interface DiagnosticAlert {
+  errorCount: number;
+  failedRequestCount: number;
+  summary: string;
+}
+
+export interface EvalResult {
+  ok: boolean;
+  value?: string;
+  type?: string;
+  truncated?: boolean;
+  error?: string;
+}
+
 export interface ObservationResult {
   tabId: number;
   url: string;
@@ -61,6 +117,8 @@ export interface ObservationResult {
   signals: ObservationSignal[];
   treeText: string;
   refCount: number;
+  mode?: 'interactive' | 'full' | 'delta';
+  deltaSummary?: ObservationDeltaSummary;
   screenshotBase64?: string;
   screenshotMimeType?: 'image/png' | 'image/jpeg';
   redactionsPresent?: boolean;
@@ -127,6 +185,7 @@ export interface TypedReceipt {
   bytes?: number;
   outputPath?: string;
   truncated?: boolean;
+  diagnosticAlert?: DiagnosticAlert;
   observation?: ObservationResult;
 }
 
@@ -168,7 +227,7 @@ export type WaitCondition =
     };
 
 export type ProgramStep =
-  | { kind: 'observe'; includeScreenshot?: boolean }
+  | { kind: 'observe'; includeScreenshot?: boolean; mode?: ObserveTreeMode }
   | {
       kind: 'click';
       ref?: ElementRef;
@@ -178,6 +237,8 @@ export type ProgramStep =
       clickCount?: number;
       holdMs?: number;
       motionProfile?: PointerMotionProfile;
+      requireApproval?: boolean;
+      approvalPrompt?: string;
     }
   | {
       kind: 'hover';
@@ -274,6 +335,7 @@ export interface ProgramResult {
   endedBy: ProgramEndedBy;
   stepReceipts: TypedReceipt[];
   finalObservation?: ObservationResult;
+  diagnosticAlert?: DiagnosticAlert;
   message?: string;
 }
 

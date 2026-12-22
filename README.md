@@ -28,8 +28,9 @@
 - **Instant Human-in-the-Loop Takeover**: Every controlled tab displays a blue screen-share border, a distinct `AI` virtual cursor, and a floating capsule bar (`Take Control [Esc]` / `Give Control Back`). Click the page or press `Esc` anytime to pause automation for login, 2FA, or manual edits.
 - **Sensitive Domain Guard**: Block agent attachment and navigation on matching domains (e.g., `paypal.com, accounts.google.com, chase.com`) directly from the extension Settings drawer.
 - **Trusted Types & Modern Web Ready**: Pure DOM/SVG overlay rendering works cleanly even on strict Trusted Types CSP sites (`google.com`, Gmail, YouTube, Docs).
-- **AXTree + `ElementRef` Engine**: Compact accessibility snapshots with per-generation `e1`, `e2` refs, collapsed closed `<select>` summaries (`options=N (collapsed)`), pagination (`maxLines` / `offsetLines`), cross-origin OOPIF traversal (`Target.setAutoAttach`), and Shadow DOM / `<slot>` traversal.
-- **Precision Interaction & Safety**: Visibility & `elementsFromPoint` occlusion hit-testing with `<label>` coordinate forwarding (`forwardedPoint`), native `<select>` keyboard/atomic selection, `FedCm` + no-effect click native-dialog escalation (`userActionRequired`), and `documentChanged` / `siteChanged` / `botCheck` / `_blank` tripwires.
+- **AXTree + Stable-Ref Auto-Delta Engine**: Same-document stable `e1`, `e2` refs across snapshots, compact `interactive` default mode with `query` and `scopeRef` filtering, automatic semantic delta diffs after actions (`+`/`~`/`-`), collapsed closed `<select>` summaries (`options=N (collapsed)`), pagination (`maxLines` / `offsetLines`), cross-origin OOPIF traversal (`Target.setAutoAttach`), and Shadow DOM / `<slot>` traversal.
+- **Unified Batch Actions & Built-in Debugging**: Execute single actions or multi-step workflows in `browser_act` with safety tripwires (`documentChanged` / `siteChanged` / `botCheck` / `obscuredBy` / `userPaused`), zero-token-when-clean passive error piggybacking, and native `browser_console`, `browser_network` (with header redaction), and `browser_eval` tools.
+- **Adaptive Screenshot & PDF Capture**: Defaults to compressed `jpeg` (`≤1568px` longest side) with automatic visible password redaction; supports `png` and `pdf` (including `landscape` export) with optional `outputPath`.
 - **Multi-Agent Shared Bridge**: Run **Claude Code**, **Cursor**, and **Antigravity** simultaneously over a single shared daemon (`9333–9336`), with zero console error spam while in Standby.
 
 <p align="center">
@@ -53,7 +54,7 @@ flowchart TB
   end
 
   subgraph Daemon["Shared Local Daemon (127.0.0.1:9333-9336)"]
-    MCP["McpServer Sessions (14 Tools per Client)"]
+    MCP["McpServer Sessions (12 Tools per Client)"]
     CORE["BrowserCoreEngine (AXTree, Refs, Hit-Test)"]
     BRIDGE["ExtensionBridgeServer (GET /health & WS /extension)"]
     MCP --> CORE
@@ -147,27 +148,25 @@ Add this single `npx` entry to **Claude Code**, **Cursor**, or **Antigravity** (
 
 ---
 
-## 14 MCP Tools
+## 12 MCP Tools
 
 <details>
 <summary><strong>Expand full tool list</strong></summary>
 
 | Tool | Purpose |
 | --- | --- |
-| `browser_status` | Check connection status, bridge port, versions, and attached/paused tabs |
-| `browser_tabs` | List, create, activate, close, or detach Chrome tabs |
+| `browser_tabs` | Inspect bridge `status`, or `list`, `create`, `activate`, `close`, or `detach` Chrome tabs |
 | `browser_navigate` | Navigate to an `http`/`https` URL, or go `back`, `forward`, or `reload` |
-| `browser_observe` | Read compact AXTree + `ElementRef` snapshot, security signals, and optional screenshot |
-| `browser_click` | Click by `ElementRef` or `(x, y)` with occlusion detection & optional in-page approval |
-| `browser_fill` | Focus and type text into input/textarea/contenteditable elements |
-| `browser_select` | Select native `<select>` options cleanly without opening OS popup menus |
-| `browser_press` | Dispatch keyboard key combinations |
-| `browser_scroll` | Scroll page or target container |
-| `browser_wait` | Wait for element, text, navigation, or DOM/network idle settlement |
-| `browser_capture` | Capture viewport or full-page screenshot |
-| `browser_upload` | Upload local file(s) via CDP `DOM.setFileInputFiles` |
+| `browser_observe` | Inspect AXTree with stable refs (`interactive` default, `full`, `delta`, `query`, `scopeRef`, optional screenshot) |
+| `browser_read` | Read page or element `text`, `html`, `value`, `checked`, or `attribute` without AXTree |
+| `browser_act` | Execute 1 or more steps (`click`, `fill`, `select`, `check`, `press`, `hover`, `drag`, `scroll`, `wait`, `read`, `navigate`) with safety tripwires and auto-delta observation |
+| `browser_capture` | Capture screenshot (`jpeg` `≤1568px` default or `png`, password-redacted) or export `pdf` (`landscape` supported) |
+| `browser_upload` | Upload local file(s) via file input, associated trigger, or dropzone (`ref` or `x, y`) |
+| `browser_download` | Click `ref` or `(x, y)` to capture `http/https`, `blob:`, or `data:` downloads to disk |
 | `browser_wait_for_resume` | Wait for human takeover completion (`Give Control Back`) and return fresh observation |
-| `browser_run_program` | Execute a multi-step sequence of actions atomically with safety tripwires |
+| `browser_console` | Read buffered console logs and uncaught exceptions (`errorsOnly`, `filter`, `clear`) |
+| `browser_network` | List network requests (static filtered by default) or inspect request/response details (headers redacted, optional body) |
+| `browser_eval` | Evaluate a JS expression or (async) function in the page (optionally bound to `ref`, OOPIF-aware) |
 
 </details>
 

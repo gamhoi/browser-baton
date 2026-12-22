@@ -1211,6 +1211,167 @@ test('download injects composedPath, navigation listener, and inline data URL de
   assert.ok(capturedInstallScript.includes('composedPath'));
   assert.ok(capturedInstallScript.includes("addEventListener('navigate', onNavigate)"));
   assert.ok(capturedInstallScript.includes('decodeDataUrl'));
+  assert.ok(capturedInstallScript.includes('origRevokeObjectURL'));
+  assert.ok(capturedInstallScript.includes('URL.revokeObjectURL = origRevokeObjectURL'));
+});
+
+test('download waits for delayed blob result after Page.downloadWillBegin, falls back to blob fetch, and fails on unreadable bytes', async () => {
+  const payload = JSON.stringify({ ok: true, source: 'offdom-blob' });
+  const payloadB64 = Buffer.from(payload, 'utf8').toString('base64');
+
+  // Case 1: Page.downloadWillBegin fires before __batonDlResult resolves
+  const base1 = createEngineMockTransport({});
+  const origSend1 = base1.transport.send.bind(base1.transport);
+  let pollCount = 0;
+  base1.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '') === 'window.__batonDlResult || null') {
+      pollCount += 1;
+      if (pollCount >= 2) {
+        return {
+          result: {
+            value: {
+              url: 'blob:http://127.0.0.1:18765/delayed-1',
+              suggestedFilename: 'offdom.json',
+              base64: payloadB64,
+            },
+          },
+        } as never;
+      }
+      return { result: { value: null } } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      setTimeout(() => {
+        base1.emitCdpEvent(1, 'Page.downloadWillBegin', {
+          url: 'blob:http://127.0.0.1:18765/delayed-1',
+          suggestedFilename: 'fallback.json',
+        });
+      }, 15);
+      return {} as never;
+    }
+    return origSend1(tabId, method, params, sessionId);
+  };
+
+  const engine1 = new BrowserCoreEngine(base1.transport);
+  await engine1.observe(1);
+  const delayedRes = await engine1.download(1, { ref: 'e1', timeoutMs: 2000 });
+  assert.equal(delayedRes.receipt.kind, 'finished');
+  assert.equal(delayedRes.suggestedFilename, 'offdom.json');
+  assert.equal(delayedRes.receipt.bytes, Buffer.from(payload, 'utf8').byteLength);
+  assert.equal(Buffer.from(delayedRes.base64 ?? '', 'base64').toString('utf8'), payload);
+  assert.ok(pollCount >= 2);
+
+  // Case 2: __batonDlResult stays null for blob: URL, falls back to page-context fetch(blobUrl)
+  const base2 = createEngineMockTransport({});
+  const origSend2 = base2.transport.send.bind(base2.transport);
+  let fetchedBlob = false;
+  base2.transport.send = async (tabId, method, params, sessionId) => {
+    const expr = String(params?.expression ?? '');
+    if (method === 'Runtime.evaluate' && expr === 'window.__batonDlResult || null') {
+      return { result: { value: null } } as never;
+    }
+    if (method === 'Runtime.evaluate' && expr.includes('fetch(u, { credentials')) {
+      assert.ok(expr.includes('blob:http://127.0.0.1:18765/fallback-2'));
+      fetchedBlob = true;
+      return { result: { value: payloadB64 } } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      setTimeout(() => {
+        base2.emitCdpEvent(1, 'Page.downloadWillBegin', {
+          url: 'blob:http://127.0.0.1:18765/fallback-2',
+          suggestedFilename: 'fallback2.json',
+        });
+      }, 15);
+      return {} as never;
+    }
+    return origSend2(tabId, method, params, sessionId);
+  };
+
+  const engine2 = new BrowserCoreEngine(base2.transport);
+  await engine2.observe(1);
+  const fallbackRes = await engine2.download(1, { ref: 'e1', timeoutMs: 2000 });
+  assert.equal(fetchedBlob, true);
+  assert.equal(fallbackRes.receipt.kind, 'finished');
+  assert.equal(fallbackRes.receipt.bytes, Buffer.from(payload, 'utf8').byteLength);
+  assert.equal(Buffer.from(fallbackRes.base64 ?? '', 'base64').toString('utf8'), payload);
+
+  // Case 3: fetch returns null -> download fails with download_unreadable (no hollow finished)
+  const base3 = createEngineMockTransport({});
+  const origSend3 = base3.transport.send.bind(base3.transport);
+  base3.transport.send = async (tabId, method, params, sessionId) => {
+    const expr = String(params?.expression ?? '');
+    if (method === 'Runtime.evaluate' && expr === 'window.__batonDlResult || null') {
+      return { result: { value: null } } as never;
+    }
+    if (method === 'Runtime.evaluate' && expr.includes('fetch(u, { credentials')) {
+      return { result: { value: null } } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      setTimeout(() => {
+        base3.emitCdpEvent(1, 'Page.downloadWillBegin', {
+          url: 'https://app.example.com/missing.bin',
+          suggestedFilename: 'missing.bin',
+        });
+      }, 15);
+      return {} as never;
+    }
+    return origSend3(tabId, method, params, sessionId);
+  };
+
+  const engine3 = new BrowserCoreEngine(base3.transport);
+  await engine3.observe(1);
+  const unreadableRes = await engine3.download(1, { ref: 'e1', timeoutMs: 1000 });
+  assert.equal(unreadableRes.receipt.kind, 'failed');
+  assert.equal(unreadableRes.receipt.reason, 'download_unreadable');
+  assert.equal(unreadableRes.base64, undefined);
+});
+
+test('evalInPage awaits async IIFE/Promise expressions and respects small maxChars truncation', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let capturedExpr = '';
+  let capturedFnDecl = '';
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('__safeSerialize')) {
+      capturedExpr = String(params?.expression ?? '');
+      // Actually execute the generated wrapper expression to prove async IIFE awaits
+      const evaluated = await (0, eval)(capturedExpr);
+      return { result: { value: evaluated } } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('__safeSerialize')) {
+      capturedFnDecl = String(params?.functionDeclaration ?? '');
+      const fn = new Function(`return (${capturedFnDecl})`)();
+      const evaluated = await fn.call({ id: 'el-1' });
+      return { result: { value: evaluated } } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const iifeRes = await engine.evalInPage(1, {
+    expression: '(async () => { await Promise.resolve(); return { ok: true, sum: 5 }; })()',
+  });
+  assert.equal(iifeRes.ok, true);
+  assert.equal(iifeRes.type, 'object');
+  assert.equal(iifeRes.value, '{"ok":true,"sum":5}');
+  assert.ok(capturedExpr.includes("await (typeof __fn === 'function' ? __fn() : __fn)"));
+
+  const refIifeRes = await engine.evalInPage(1, {
+    ref: 'e1',
+    expression: '(async () => { await Promise.resolve(); return { ok: true, ref: true }; })()',
+  });
+  assert.equal(refIifeRes.ok, true);
+  assert.equal(refIifeRes.value, '{"ok":true,"ref":true}');
+  assert.ok(capturedFnDecl.includes("await (typeof __fn === 'function' ? __fn(this) : __fn)"));
+
+  const truncRes = await engine.evalInPage(1, {
+    expression: "'A'.repeat(100)",
+    maxChars: 20,
+  });
+  assert.equal(truncRes.ok, true);
+  assert.equal(truncRes.truncated, true);
+  assert.ok(truncRes.value?.startsWith(`${'A'.repeat(20)}\n… (truncated at 20 of 100 chars)`));
 });
 
 test('uploadFiles restricts upward sibling traversal to interactive triggers and stops at container boundaries', async () => {

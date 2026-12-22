@@ -1,6 +1,7 @@
 import type {
   ObservationResult,
   ObservationSignal,
+  ObserveTreeMode,
   OopifSessionInfo,
   Viewport,
 } from '../shared/protocol.js';
@@ -195,6 +196,249 @@ export interface ObservePageOptions {
   maxDepth?: number;
   maxLines?: number;
   offsetLines?: number;
+  navSeq?: number;
+  mode?: ObserveTreeMode;
+  query?: string;
+  scopeRef?: string;
+}
+
+export interface PageProbeResult {
+  url: string;
+  title: string;
+  signals: ObservationSignal[];
+}
+
+export interface ObservedSnapshotBaseline {
+  url: string;
+  navSeq: number;
+  lines: string[];
+}
+
+const PAGE_PROBE_EXPRESSION = `(() => {
+  const collectAll = (root) => {
+    const out = [];
+    if (!root || !root.querySelectorAll) return out;
+    for (const el of root.querySelectorAll('*')) {
+      out.push(el);
+      if (el.shadowRoot) out.push(...collectAll(el.shadowRoot));
+    }
+    return out;
+  };
+  const allEls = collectAll(document);
+  const inputs = allEls.filter(el => el.tagName === 'INPUT');
+  const iframes = allEls.filter(el => el.tagName === 'IFRAME');
+  const signals = [];
+  const hasPassword = inputs.some(i => i.type === 'password' && (i.offsetParent !== null || (typeof i.checkVisibility === 'function' && i.checkVisibility())));
+  if (hasPassword) signals.push({ kind: 'passwordInputPresent' });
+  const hasOtp = inputs.some(i =>
+    i.autocomplete === 'one-time-code' ||
+    /otp|2fa|verification.?code|passcode/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || ''))
+  );
+  if (hasOtp) signals.push({ kind: 'oneTimeCodeInputPresent' });
+  const hasCc = inputs.some(i =>
+    (i.autocomplete || '').startsWith('cc-') ||
+    /card.?number|cvv|cvc/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || ''))
+  );
+  if (hasCc) signals.push({ kind: 'ccNumberInputPresent' });
+  const href = location.href.toLowerCase();
+  if (/checkout|payment|billing/.test(href)) signals.push({ kind: 'checkoutPage' });
+  if (/login|signin|sign-in|auth/.test(href) && hasPassword) signals.push({ kind: 'signInPage' });
+  const bodyText = document.body ? document.body.innerText : '';
+  const isVisibleFrame = (f) => {
+    const st = window.getComputedStyle(f);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
+      return false;
+    }
+    const r = f.getBoundingClientRect();
+    return r.width >= 30 && r.height >= 30;
+  };
+  const hasCaptchaFrame = iframes.some(
+    (f) => /recaptcha|hcaptcha|turnstile/i.test(f.src || '') && isVisibleFrame(f),
+  );
+  const hasChallengeText =
+    bodyText.length < 4000 &&
+    /\\b(I am human|Verify you are human|Check the box to continue)\\b/i.test(bodyText);
+  if (/checkpoint\\/|\\/captcha|\\/challenge|cf-chl/i.test(href) || hasCaptchaFrame || hasChallengeText) {
+    signals.push({ kind: 'botCheck' });
+  }
+  return { url: location.href, title: document.title || '', signals };
+})()`;
+
+export async function probePageSignals(
+  transport: CdpTransport,
+  tabId: number,
+): Promise<PageProbeResult> {
+  const res = await transport
+    .send<{ result?: { value?: unknown } }>(tabId, 'Runtime.evaluate', {
+      expression: PAGE_PROBE_EXPRESSION,
+      returnByValue: true,
+    })
+    .catch(() => undefined);
+  const val = res?.result?.value;
+  if (!val || typeof val !== 'object') {
+    return { url: '', title: '', signals: [] };
+  }
+  const obj = val as Record<string, unknown>;
+  return {
+    url: typeof obj.url === 'string' ? obj.url : '',
+    title: typeof obj.title === 'string' ? obj.title : '',
+    signals: Array.isArray(obj.signals) ? (obj.signals as ObservationSignal[]) : [],
+  };
+}
+
+function getLineIndent(line: string): number {
+  let spaces = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ' ') spaces++;
+    else break;
+  }
+  return spaces;
+}
+
+function isFrameHeaderLine(line: string): boolean {
+  return line.startsWith('[iframe ') || line.startsWith('[oopif ');
+}
+
+function filterLinesByQuery(lines: string[], query: string): string[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return lines;
+
+  const keep = new Set<number>();
+  const ancestorStack: Array<{ indent: number; index: number }> = [];
+  let currentFrameHeaderIdx: number | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (isFrameHeaderLine(line)) {
+      currentFrameHeaderIdx = i;
+      ancestorStack.length = 0;
+      continue;
+    }
+
+    const indent = getLineIndent(line);
+    while (
+      ancestorStack.length > 0 &&
+      ancestorStack[ancestorStack.length - 1].indent >= indent
+    ) {
+      ancestorStack.pop();
+    }
+
+    if (line.toLowerCase().includes(needle)) {
+      if (currentFrameHeaderIdx !== null) keep.add(currentFrameHeaderIdx);
+      for (const anc of ancestorStack) keep.add(anc.index);
+      keep.add(i);
+    }
+
+    ancestorStack.push({ indent, index: i });
+  }
+
+  return lines.filter((_, idx) => keep.has(idx));
+}
+
+const REF_LINE_REGEX = /\[ref=(e\d+)\]/;
+
+export function computeObservationDelta(
+  prev: ObservedSnapshotBaseline | undefined,
+  curr: { obs: ObservationResult; navSeq: number; lines: string[] },
+): ObservationResult {
+  if (!prev || prev.navSeq !== curr.navSeq) {
+    return {
+      ...curr.obs,
+      mode: curr.obs.mode === 'full' ? 'full' : 'interactive',
+    };
+  }
+
+  const prevByRef = new Map<string, string>();
+  const prevNonRef = new Map<string, number>();
+  for (const line of prev.lines) {
+    const trimmed = line.trim();
+    const match = REF_LINE_REGEX.exec(trimmed);
+    if (match) {
+      prevByRef.set(match[1], trimmed);
+    } else {
+      prevNonRef.set(trimmed, (prevNonRef.get(trimmed) ?? 0) + 1);
+    }
+  }
+
+  const currByRef = new Map<string, string>();
+  const currNonRef = new Map<string, number>();
+  const added: string[] = [];
+  const changed: string[] = [];
+
+  for (const line of curr.lines) {
+    const trimmed = line.trim();
+    const match = REF_LINE_REGEX.exec(trimmed);
+    if (match) {
+      const ref = match[1];
+      currByRef.set(ref, trimmed);
+      const prevLine = prevByRef.get(ref);
+      if (prevLine === undefined) {
+        added.push(line);
+      } else if (prevLine !== trimmed) {
+        changed.push(line);
+      }
+    } else {
+      const seenCount = (currNonRef.get(trimmed) ?? 0) + 1;
+      currNonRef.set(trimmed, seenCount);
+      if (seenCount > (prevNonRef.get(trimmed) ?? 0)) {
+        added.push(line);
+      }
+    }
+  }
+
+  let removed = 0;
+  for (const ref of prevByRef.keys()) {
+    if (!currByRef.has(ref)) removed++;
+  }
+  for (const [line, count] of prevNonRef.entries()) {
+    const currCount = currNonRef.get(line) ?? 0;
+    if (count > currCount) removed += count - currCount;
+  }
+
+  if (
+    added.length === 0 &&
+    changed.length === 0 &&
+    removed === 0 &&
+    prev.url === curr.obs.url
+  ) {
+    return {
+      ...curr.obs,
+      mode: 'delta',
+      treeText: '',
+      totalLines: 0,
+      truncated: false,
+      nextOffset: undefined,
+      deltaSummary: { added: 0, changed: 0, removed: 0, unchanged: true },
+    };
+  }
+
+  const changeCount = added.length + changed.length;
+  const threshold = Math.max(20, Math.floor(curr.lines.length * 0.45));
+  if (changeCount <= 45 && changeCount <= threshold) {
+    const deltaLines: string[] = [];
+    for (const line of added) deltaLines.push(`+ ${line.trimStart().replace(/^-\s+/, '')}`);
+    for (const line of changed) deltaLines.push(`~ ${line.trimStart().replace(/^-\s+/, '')}`);
+    if (removed > 0) deltaLines.push(`- (${removed} lines removed)`);
+    return {
+      ...curr.obs,
+      mode: 'delta',
+      treeText: deltaLines.join('\n'),
+      totalLines: deltaLines.length,
+      truncated: false,
+      nextOffset: undefined,
+      deltaSummary: {
+        added: added.length,
+        changed: changed.length,
+        removed,
+        unchanged: false,
+      },
+    };
+  }
+
+  return {
+    ...curr.obs,
+    mode: curr.obs.mode === 'full' ? 'full' : 'interactive',
+  };
 }
 
 function extractFallbackLabelFromAttrs(
@@ -251,18 +495,25 @@ function countDescendantOptions(
   return count;
 }
 
-export async function observePage(
+export async function observePageWithLines(
   transport: CdpTransport,
   refs: RefRegistry,
   tabId: number,
   options: ObservePageOptions = {},
-): Promise<ObservationResult> {
+): Promise<{ obs: ObservationResult; lines: string[]; scopeFound?: boolean }> {
   const maxDepth = options.maxDepth ?? 16;
   const maxLines = Math.max(1, options.maxLines ?? 450);
   const offsetLines = Math.max(0, options.offsetLines ?? 0);
-  const internalCap = Math.min(4000, offsetLines + maxLines + 2000);
+  const mode: ObserveTreeMode = options.mode ?? 'full';
+  const hasFilter = Boolean(options.query?.trim() || options.scopeRef);
+  const internalCap = hasFilter ? 4000 : Math.min(4000, offsetLines + maxLines + 2000);
 
-  const generation = refs.beginSnapshot(tabId);
+  const scopeTarget = options.scopeRef ? refs.resolve(tabId, options.scopeRef) : undefined;
+  const scopeMatchKey = scopeTarget
+    ? `${scopeTarget.sessionId ?? ''}:${scopeTarget.frameId}:${scopeTarget.backendNodeId}`
+    : undefined;
+
+  const generation = refs.beginSnapshot(tabId, options.navSeq);
 
   const [frameTreeRes, layoutMetrics, pageMeta, snapshotRes] = await Promise.all([
     transport
@@ -272,62 +523,10 @@ export async function observePage(
       .send<LayoutMetricsResult>(tabId, 'Page.getLayoutMetrics')
       .catch(() => ({}) as LayoutMetricsResult),
     transport
-      .send<{ result?: { value?: { url: string; title: string; signals: ObservationSignal[] } } }>(
-        tabId,
-        'Runtime.evaluate',
-        {
-          expression: `(() => {
-            const collectAll = (root) => {
-              const out = [];
-              if (!root || !root.querySelectorAll) return out;
-              for (const el of root.querySelectorAll('*')) {
-                out.push(el);
-                if (el.shadowRoot) out.push(...collectAll(el.shadowRoot));
-              }
-              return out;
-            };
-            const allEls = collectAll(document);
-            const inputs = allEls.filter(el => el.tagName === 'INPUT');
-            const iframes = allEls.filter(el => el.tagName === 'IFRAME');
-            const signals = [];
-            const hasPassword = inputs.some(i => i.type === 'password' && (i.offsetParent !== null || (typeof i.checkVisibility === 'function' && i.checkVisibility())));
-            if (hasPassword) signals.push({ kind: 'passwordInputPresent' });
-            const hasOtp = inputs.some(i =>
-              i.autocomplete === 'one-time-code' ||
-              /otp|2fa|verification.?code|passcode/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || ''))
-            );
-            if (hasOtp) signals.push({ kind: 'oneTimeCodeInputPresent' });
-            const hasCc = inputs.some(i =>
-              (i.autocomplete || '').startsWith('cc-') ||
-              /card.?number|cvv|cvc/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || ''))
-            );
-            if (hasCc) signals.push({ kind: 'ccNumberInputPresent' });
-            const href = location.href.toLowerCase();
-            if (/checkout|payment|billing/.test(href)) signals.push({ kind: 'checkoutPage' });
-            if (/login|signin|sign-in|auth/.test(href) && hasPassword) signals.push({ kind: 'signInPage' });
-            const bodyText = document.body ? document.body.innerText : '';
-            const isVisibleFrame = (f) => {
-              const st = window.getComputedStyle(f);
-              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) {
-                return false;
-              }
-              const r = f.getBoundingClientRect();
-              return r.width >= 30 && r.height >= 30;
-            };
-            const hasCaptchaFrame = iframes.some(
-              (f) => /recaptcha|hcaptcha|turnstile/i.test(f.src || '') && isVisibleFrame(f),
-            );
-            const hasChallengeText =
-              bodyText.length < 4000 &&
-              /\\b(I am human|Verify you are human|Check the box to continue)\\b/i.test(bodyText);
-            if (/checkpoint\\/|\\/captcha|\\/challenge|cf-chl/i.test(href) || hasCaptchaFrame || hasChallengeText) {
-              signals.push({ kind: 'botCheck' });
-            }
-            return { url: location.href, title: document.title || '', signals };
-          })()`,
-          returnByValue: true,
-        },
-      )
+      .send<{ result?: { value?: PageProbeResult } }>(tabId, 'Runtime.evaluate', {
+        expression: PAGE_PROBE_EXPRESSION,
+        returnByValue: true,
+      })
       .catch(() => undefined),
     transport
       .send<DOMSnapshotResult>(tabId, 'DOMSnapshot.captureSnapshot', {
@@ -459,6 +658,7 @@ export async function observePage(
   }
 
   const allLines: string[] = [];
+  let scopeFound = false;
 
   for (const { frameId, sessionId, url: oopifUrl, nodes } of axByFrame) {
     if (nodes.length === 0) continue;
@@ -476,15 +676,23 @@ export async function observePage(
     const roots = nodes.filter((n) => !n.parentId || !nodeMap.has(n.parentId));
     const visited = new Set<string>();
 
-    const walk = (node: AXNode, depth: number) => {
-      if (allLines.length >= internalCap || depth > maxDepth || visited.has(node.nodeId)) {
+    const walk = (node: AXNode, depth: number, inScope: boolean) => {
+      if (visited.has(node.nodeId)) {
         return;
       }
       visited.add(node.nodeId);
 
+      const bId = node.backendDOMNodeId;
+      const nodeKey = bId !== undefined ? `${sessionId ?? ''}:${frameId}:${bId}` : undefined;
+      const matchesScopeRoot = Boolean(scopeMatchKey && nodeKey === scopeMatchKey);
+      const effectiveInScope = !scopeMatchKey || inScope || matchesScopeRoot;
+      if (matchesScopeRoot) scopeFound = true;
+
+      const emitAllowed =
+        effectiveInScope && allLines.length < internalCap && depth <= maxDepth;
+
       const role = String(node.role?.value ?? '');
       const name = truncateText(String(node.name?.value ?? ''), 120);
-      const bId = node.backendDOMNodeId;
       const isClickable = !sessionId && bId !== undefined && clickableBackendIds.has(bId);
       const hasLayout =
         Boolean(sessionId) ||
@@ -531,29 +739,33 @@ export async function observePage(
           refSuffix = ` [ref=${ref}]`;
         }
 
-        const attrs = formatAttrString(node, isClickable);
-        if (isInteractive && name.length === 0 && bId !== undefined) {
-          const fb = fallbackLabelByBackendId.get(bId);
-          if (fb) attrs.push(`labelHint=${JSON.stringify(truncateText(fb, 60))}`);
-        }
-        if (shouldCollapseOptions) {
-          attrs.push(`options=${collapsedOptionCount} (collapsed)`);
-        }
+        if (emitAllowed) {
+          const attrs = formatAttrString(node, isClickable);
+          if (isInteractive && name.length === 0 && bId !== undefined) {
+            const fb = fallbackLabelByBackendId.get(bId);
+            if (fb) attrs.push(`labelHint=${JSON.stringify(truncateText(fb, 60))}`);
+          }
+          if (shouldCollapseOptions) {
+            attrs.push(`options=${collapsedOptionCount} (collapsed)`);
+          }
 
-        const namePart = name ? ` ${JSON.stringify(name)}` : '';
-        const attrPart = attrs.length > 0 ? ` (${attrs.join(', ')})` : '';
-        const offscreenHint = !hasLayout && isInteractive ? ' [offscreen/no-box]' : '';
-        const indent = '  '.repeat(Math.min(depth, 10));
-        allLines.push(`${indent}- ${role}${namePart}${refSuffix}${attrPart}${offscreenHint}`);
-        emittedHere = true;
+          const namePart = name ? ` ${JSON.stringify(name)}` : '';
+          const attrPart = attrs.length > 0 ? ` (${attrs.join(', ')})` : '';
+          const offscreenHint = !hasLayout && isInteractive ? ' [offscreen/no-box]' : '';
+          const indentDepth = scopeMatchKey && matchesScopeRoot ? 0 : depth;
+          const indent = '  '.repeat(Math.min(indentDepth, 10));
+          allLines.push(`${indent}- ${role}${namePart}${refSuffix}${attrPart}${offscreenHint}`);
+          emittedHere = true;
+        }
       } else if (
+        mode === 'full' &&
+        emitAllowed &&
         !node.ignored &&
         !isHidden &&
         role === 'StaticText' &&
         name.length > 0 &&
         depth <= 6
       ) {
-        // Include concise static text only when short and non-redundant
         const parent = node.parentId ? nodeMap.get(node.parentId) : undefined;
         const parentName = truncateText(String(parent?.name?.value ?? ''), 120);
         if (name !== parentName && name.length >= 2) {
@@ -567,20 +779,24 @@ export async function observePage(
         return;
       }
 
-      const nextDepth = emittedHere ? depth + 1 : depth;
+      const nextDepth = scopeMatchKey && matchesScopeRoot ? 1 : emittedHere ? depth + 1 : depth;
       for (const childId of node.childIds ?? []) {
         const child = nodeMap.get(childId);
-        if (child) walk(child, nextDepth);
+        if (child) walk(child, nextDepth, effectiveInScope);
       }
     };
 
     for (const root of roots) {
-      walk(root, 0);
+      walk(root, 0, false);
     }
     if (frameHeader && allLines.length > beforeLen) {
       allLines.splice(beforeLen, 0, frameHeader);
     }
   }
+
+  const filteredLines = options.query?.trim()
+    ? filterLinesByQuery(allLines, options.query)
+    : allLines;
 
   const vv = layoutMetrics.cssVisualViewport ?? layoutMetrics.visualViewport ?? {};
   const cs = layoutMetrics.cssContentSize ?? layoutMetrics.contentSize ?? {};
@@ -600,8 +816,8 @@ export async function observePage(
   const title = pageMeta?.result?.value?.title ?? '';
   const signals = pageMeta?.result?.value?.signals ?? [];
 
-  const totalLines = allLines.length;
-  const sliced = allLines.slice(offsetLines, offsetLines + maxLines);
+  const totalLines = filteredLines.length;
+  const sliced = filteredLines.slice(offsetLines, offsetLines + maxLines);
   const truncated = offsetLines + maxLines < totalLines;
   const nextOffset = truncated ? offsetLines + maxLines : undefined;
 
@@ -611,7 +827,7 @@ export async function observePage(
     );
   }
 
-  return {
+  const obs: ObservationResult = {
     tabId,
     url,
     title,
@@ -620,8 +836,25 @@ export async function observePage(
     signals,
     treeText: sliced.join('\n'),
     refCount: refs.getRefCount(tabId),
+    mode,
     truncated,
     nextOffset,
     totalLines,
   };
+
+  return {
+    obs,
+    lines: allLines,
+    ...(options.scopeRef ? { scopeFound } : {}),
+  };
+}
+
+export async function observePage(
+  transport: CdpTransport,
+  refs: RefRegistry,
+  tabId: number,
+  options: ObservePageOptions = {},
+): Promise<ObservationResult> {
+  const { obs } = await observePageWithLines(transport, refs, tabId, options);
+  return obs;
 }

@@ -254,6 +254,14 @@ async function attachTab(tabId: number): Promise<void> {
   tabControlMode.set(tabId, 'agent');
 
   await chrome.debugger.sendCommand(target, 'Page.enable').catch(() => {});
+  await chrome.debugger.sendCommand(target, 'Runtime.enable').catch(() => {});
+  await chrome.debugger
+    .sendCommand(target, 'Network.enable', {
+      maxTotalBufferSize: 10_000_000,
+      maxResourceBufferSize: 5_000_000,
+      maxPostDataSize: 65_536,
+    })
+    .catch(() => {});
   await chrome.debugger
     .sendCommand(target, 'Page.setLifecycleEventsEnabled', { enabled: true })
     .catch(() => {});
@@ -764,10 +772,31 @@ async function connectBridge(options?: { manual?: boolean }): Promise<void> {
   return connectInFlight;
 }
 
+const DROPPED_NOISY_CDP_EVENTS = new Set([
+  'Runtime.executionContextCreated',
+  'Runtime.executionContextDestroyed',
+  'Runtime.executionContextsCleared',
+  'Network.dataReceived',
+  'Network.requestWillBeSentExtraInfo',
+  'Network.responseReceivedExtraInfo',
+]);
+
 // Forward CDP events + handle Take Control and JS dialogs
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
   if (tabId == null) return;
+
+  if (DROPPED_NOISY_CDP_EVENTS.has(method)) {
+    return;
+  }
+
+  if (method === 'Runtime.consoleAPICalled') {
+    const ctxId = (params as { executionContextId?: number } | undefined)?.executionContextId;
+    const overlayCtxId = overlayContextIds.get(tabId);
+    if (ctxId !== undefined && overlayCtxId !== undefined && ctxId === overlayCtxId) {
+      return;
+    }
+  }
 
   if (method === 'Page.javascriptDialogOpening') {
     if (tabControlMode.get(tabId) !== 'user') {

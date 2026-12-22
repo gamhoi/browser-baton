@@ -1,5 +1,6 @@
 import type {
   ObservationResult,
+  ObserveMode,
   ProgramEndedBy,
   ProgramResult,
   ProgramStep,
@@ -19,7 +20,7 @@ export async function runPageProgram(
   engine: BrowserCoreEngine,
   tabId: number,
   steps: ProgramStep[],
-  options: { timeoutMs?: number; maxSteps?: number } = {},
+  options: { timeoutMs?: number; maxSteps?: number; observe?: ObserveMode } = {},
 ): Promise<ProgramResult> {
   const maxSteps = Math.min(options.maxSteps ?? 15, 25);
   const timeoutMs = options.timeoutMs ?? 20_000;
@@ -35,15 +36,40 @@ export async function runPageProgram(
     };
   }
 
-  const initialObs = await engine.observe(tabId, { includeScreenshot: false });
-  const initialOrigin = getOrigin(initialObs.url);
-  const initialHasSignIn = initialObs.signals.some((s) => s.kind === 'signInPage');
-  const initialHasCheckout = initialObs.signals.some(
-    (s) => s.kind === 'checkoutPage' || s.kind === 'ccNumberInputPresent',
+  const diagWatermark = engine.diagnostics.snapshotWatermark(tabId);
+  const needsRef = steps.some(
+    (s) =>
+      ('ref' in s && Boolean(s.ref)) ||
+      ('fromRef' in s && Boolean(s.fromRef)) ||
+      ('toRef' in s && Boolean(s.toRef)) ||
+      (s.kind === 'wait' && s.condition.kind === 'elementState'),
   );
+  let lastObs: ObservationResult | undefined;
+  let initialOrigin: string;
+  let initialHasSignIn: boolean;
+  let initialHasCheckout: boolean;
+
+  if (needsRef && engine.refs.getRefCount(tabId) === 0) {
+    const initialObs = await engine.observe(tabId, {
+      mode: 'interactive',
+      includeScreenshot: false,
+    });
+    lastObs = initialObs;
+    initialOrigin = getOrigin(initialObs.url);
+    initialHasSignIn = initialObs.signals.some((s) => s.kind === 'signInPage');
+    initialHasCheckout = initialObs.signals.some(
+      (s) => s.kind === 'checkoutPage' || s.kind === 'ccNumberInputPresent',
+    );
+  } else {
+    const initialProbe = await engine.probeSignals(tabId);
+    initialOrigin = getOrigin(initialProbe.url);
+    initialHasSignIn = initialProbe.signals.some((s) => s.kind === 'signInPage');
+    initialHasCheckout = initialProbe.signals.some(
+      (s) => s.kind === 'checkoutPage' || s.kind === 'ccNumberInputPresent',
+    );
+  }
 
   const receipts: TypedReceipt[] = [];
-  let lastObs: ObservationResult = initialObs;
   let obsDirty = false;
   let endedBy: ProgramEndedBy = 'completed';
 
@@ -61,6 +87,7 @@ export async function runPageProgram(
       case 'observe': {
         lastObs = await engine.observe(tabId, {
           includeScreenshot: step.includeScreenshot,
+          mode: step.mode ?? 'interactive',
         });
         obsDirty = false;
         receipt = {
@@ -80,6 +107,8 @@ export async function runPageProgram(
           clickCount: step.clickCount,
           holdMs: step.holdMs,
           motionProfile: step.motionProfile,
+          requireApproval: step.requireApproval,
+          approvalPrompt: step.approvalPrompt,
           observeAfter: false,
         });
         break;
@@ -169,8 +198,12 @@ export async function runPageProgram(
       }
       case 'navigate': {
         receipt = step.url
-          ? await engine.navigate(tabId, { kind: 'url', url: step.url })
-          : await engine.navigate(tabId, { kind: step.history ?? 'reload' });
+          ? await engine.navigate(tabId, { kind: 'url', url: step.url }, { observe: 'none' })
+          : await engine.navigate(
+              tabId,
+              { kind: step.history ?? 'reload' },
+              { observe: 'none' },
+            );
         break;
       }
       case 'wait': {
@@ -180,7 +213,7 @@ export async function runPageProgram(
     }
 
     receipts.push(receipt);
-    if (step.kind !== 'observe') {
+    if (step.kind !== 'observe' && step.kind !== 'read') {
       obsDirty = true;
     }
 
@@ -215,7 +248,7 @@ export async function runPageProgram(
 
     if (receipt.openedNewTab && i < steps.length - 1) {
       endedBy = 'newTabOpened';
-      lastObs = await engine.observe(tabId, { includeScreenshot: false });
+      lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
       obsDirty = false;
       break;
     }
@@ -232,56 +265,68 @@ export async function runPageProgram(
         );
       if (remainingNeedsRef) {
         endedBy = 'documentChanged';
-        lastObs = await engine.observe(tabId, { includeScreenshot: false });
+        lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
         obsDirty = false;
         break;
       }
     }
 
-    // Tripwire check on mutating actions
+    // Fast signal-only tripwire check on mutating actions (avoids redundant AXTree/DOMSnapshot)
     if (
       step.kind === 'click' ||
       step.kind === 'fill' ||
       step.kind === 'press' ||
       step.kind === 'check'
     ) {
-      const checkObs = await engine.observe(tabId, { includeScreenshot: false });
-      lastObs = checkObs;
-      obsDirty = false;
-
-      const newOrigin = getOrigin(checkObs.url);
+      const probe = await engine.probeSignals(tabId);
+      const newOrigin = getOrigin(probe.url);
       if (initialOrigin && newOrigin && newOrigin !== initialOrigin) {
         endedBy = 'siteChanged';
+        lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
+        obsDirty = false;
         break;
       }
-      const nowSignIn = checkObs.signals.some((s) => s.kind === 'signInPage');
+      const nowSignIn = probe.signals.some((s) => s.kind === 'signInPage');
       if (!initialHasSignIn && nowSignIn) {
         endedBy = 'signIn';
+        lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
+        obsDirty = false;
         break;
       }
-      const nowCheckout = checkObs.signals.some(
+      const nowCheckout = probe.signals.some(
         (s) => s.kind === 'checkoutPage' || s.kind === 'ccNumberInputPresent',
       );
       if (!initialHasCheckout && nowCheckout) {
         endedBy = 'checkout';
+        lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
+        obsDirty = false;
         break;
       }
-      if (checkObs.signals.some((s) => s.kind === 'botCheck')) {
+      if (probe.signals.some((s) => s.kind === 'botCheck')) {
         endedBy = 'botCheck';
+        lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
+        obsDirty = false;
         break;
       }
     }
   }
 
-  if (obsDirty && endedBy === 'completed') {
-    lastObs = await engine.observe(tabId, { includeScreenshot: false });
+  const lastStepKind = receipts.length > 0 ? steps[receipts.length - 1]?.kind : undefined;
+  const effectiveObserve: ObserveMode =
+    options.observe ?? (lastStepKind === 'read' || lastStepKind === 'observe' ? 'none' : 'delta');
+
+  if (obsDirty && endedBy === 'completed' && effectiveObserve !== 'none') {
+    lastObs = await engine.observeAfterAction(tabId, effectiveObserve);
   }
+
+  const diagnosticAlert = engine.diagnostics.getAlertsSince(tabId, diagWatermark);
 
   return {
     completedSteps: receipts.length,
     totalSteps: steps.length,
     endedBy,
     stepReceipts: receipts,
-    finalObservation: lastObs,
+    ...(lastObs ? { finalObservation: lastObs } : {}),
+    ...(diagnosticAlert ? { diagnosticAlert } : {}),
   };
 }

@@ -2,11 +2,17 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  ConsoleEntry,
   ElementReadKind,
   ElementRef,
+  EvalResult,
   MouseButton,
   NativeDialogInfo,
+  NetworkEntryDetail,
+  NetworkEntrySummary,
   ObservationResult,
+  ObserveMode,
+  ObserveTreeMode,
   PointerMotionProfile,
   ProgramResult,
   ProgramStep,
@@ -21,7 +27,13 @@ import {
   resolveActionablePoint,
   resolveElementObjectId,
 } from './actionability.js';
-import { observePage } from './ax-observe.js';
+import {
+  computeObservationDelta,
+  observePageWithLines,
+  probePageSignals,
+  type ObservedSnapshotBaseline,
+  type PageProbeResult,
+} from './ax-observe.js';
 import {
   capturePdf,
   captureScreenshot,
@@ -30,6 +42,7 @@ import {
 } from './capture.js';
 import type { CdpTransport } from './cdp.js';
 import { selectNativeOption } from './closed-select.js';
+import { TabDiagnosticsTracker } from './diagnostics.js';
 import {
   clickAtPoint,
   dragPointerPath,
@@ -51,7 +64,9 @@ function sleep(ms: number): Promise<void> {
 export class BrowserCoreEngine {
   readonly refs = new RefRegistry();
   readonly lifecycle: TabLifecycleTracker;
+  readonly diagnostics: TabDiagnosticsTracker;
   private readonly lastPointerByTab = new Map<number, Point>();
+  private readonly lastObservedByTab = new Map<number, ObservedSnapshotBaseline>();
   private readonly userPausedTabs = new Set<number>();
   private readonly activeNativeDialogByTab = new Map<number, NativeDialogInfo>();
   private readonly consecutiveNoEffectClicksByTab = new Map<number, number>();
@@ -66,6 +81,7 @@ export class BrowserCoreEngine {
 
   constructor(private readonly transport: CdpTransport) {
     this.lifecycle = new TabLifecycleTracker(transport);
+    this.diagnostics = new TabDiagnosticsTracker(transport);
     this.transport.onEvent?.((ev) => {
       if (ev.method === 'FedCm.dialogShown') {
         const p = (ev.params ?? {}) as {
@@ -120,7 +136,9 @@ export class BrowserCoreEngine {
   private cleanupTabState(tabId: number, reason: string): void {
     this.refs.clearTab(tabId);
     this.lifecycle.clearTab(tabId);
+    this.diagnostics.clearTab(tabId);
     this.lastPointerByTab.delete(tabId);
+    this.lastObservedByTab.delete(tabId);
     this.userPausedTabs.delete(tabId);
     this.activeNativeDialogByTab.delete(tabId);
     this.consecutiveNoEffectClicksByTab.delete(tabId);
@@ -252,12 +270,14 @@ export class BrowserCoreEngine {
       | { kind: 'back' }
       | { kind: 'forward' }
       | { kind: 'reload' },
+    options: { observe?: ObserveMode } = {},
   ): Promise<TypedReceipt> {
     if (this.userPausedTabs.has(tabId)) {
       return this.pausedReceipt('navigate', tabId);
     }
     return this.withInputBracket(tabId, 'Navigating…', async () => {
       const before = this.lifecycle.snapshotState(tabId);
+      const diagWatermark = this.diagnostics.snapshotWatermark(tabId);
       if (action.kind === 'url') {
         const parsed = new URL(action.url);
         if (!['http:', 'https:'].includes(parsed.protocol)) {
@@ -299,16 +319,21 @@ export class BrowserCoreEngine {
         minWaitMs: 120,
       });
       await this.waitForLoadQuiescence(tabId, 2000);
-      const observation = await this.observe(tabId, { includeScreenshot: false });
+      const observeMode = options.observe ?? 'interactive';
+      const observation = await this.observeAfterAction(tabId, observeMode);
+      const currentUrl =
+        observation?.url ?? (await this.probeSignals(tabId)).url;
+      const diagnosticAlert = this.diagnostics.getAlertsSince(tabId, diagWatermark);
       return {
         kind: 'finished',
         action: 'navigate',
         tabId,
         changed: true,
-        observedValue: observation.url,
+        observedValue: currentUrl,
         transition: settled.transition,
         readiness: settled.readiness,
-        observation,
+        ...(diagnosticAlert ? { diagnosticAlert } : {}),
+        ...(observation ? { observation } : {}),
       };
     });
   }
@@ -330,20 +355,64 @@ export class BrowserCoreEngine {
     }
   }
 
+  async probeSignals(tabId: number): Promise<PageProbeResult> {
+    await this.ensureAttached(tabId);
+    const probe = await probePageSignals(this.transport, tabId);
+    const nativeDialog = this.activeNativeDialogByTab.get(tabId);
+    if (nativeDialog && !probe.signals.some((s) => s.kind === 'nativeDialog')) {
+      const desc = [nativeDialog.type, nativeDialog.title, nativeDialog.subtitle]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .join(': ');
+      probe.signals.push({
+        kind: 'nativeDialog',
+        detail:
+          desc ||
+          'Chrome native dialog active; ask the user to handle it and call browser_wait_for_resume.',
+      });
+    }
+    return probe;
+  }
+
+  async observeAfterAction(
+    tabId: number,
+    mode: ObserveMode,
+  ): Promise<ObservationResult | undefined> {
+    if (mode === 'none') return undefined;
+    return this.observe(tabId, { mode, includeScreenshot: false });
+  }
+
   async observe(
     tabId: number,
     options: {
       includeScreenshot?: boolean;
       fullPage?: boolean;
+      maxDepth?: number;
       maxLines?: number;
       offsetLines?: number;
+      mode?: 'interactive' | 'full' | 'delta';
+      query?: string;
+      scopeRef?: ElementRef;
+      screenshotFormat?: 'jpeg' | 'png';
+      quality?: number;
+      maxDimension?: number;
     } = {},
   ): Promise<ObservationResult> {
     await this.ensureAttached(tabId);
-    const obs = await observePage(this.transport, this.refs, tabId, {
+    const requestedMode = options.mode ?? 'interactive';
+    const treeMode: ObserveTreeMode = requestedMode === 'full' ? 'full' : 'interactive';
+    const navSeq = this.getNavSeq(tabId);
+    const hasFilter = Boolean(options.query?.trim() || options.scopeRef);
+
+    const { obs, lines } = await observePageWithLines(this.transport, this.refs, tabId, {
+      maxDepth: options.maxDepth,
       maxLines: options.maxLines,
       offsetLines: options.offsetLines,
+      navSeq,
+      mode: treeMode,
+      query: options.query,
+      scopeRef: options.scopeRef,
     });
+
     const nativeDialog = this.activeNativeDialogByTab.get(tabId);
     if (nativeDialog && !obs.signals.some((s) => s.kind === 'nativeDialog')) {
       const desc = [nativeDialog.type, nativeDialog.title, nativeDialog.subtitle]
@@ -356,16 +425,35 @@ export class BrowserCoreEngine {
           'Chrome native dialog active; ask the user to handle it and call browser_wait_for_resume.',
       });
     }
+
+    let finalObs: ObservationResult = obs;
+    if (requestedMode === 'delta' && !hasFilter) {
+      const prev = this.lastObservedByTab.get(tabId);
+      finalObs = computeObservationDelta(prev, { obs, navSeq, lines });
+    }
+
+    if (!hasFilter) {
+      this.lastObservedByTab.set(tabId, {
+        url: obs.url,
+        navSeq,
+        lines,
+      });
+    }
+
     if (options.includeScreenshot) {
+      const fmt = options.screenshotFormat ?? 'jpeg';
       const shot = await captureScreenshot(this.transport, tabId, {
         fullPage: options.fullPage,
         redactPasswords: true,
+        format: fmt,
+        quality: options.quality ?? 80,
+        maxDimension: options.maxDimension ?? (fmt === 'jpeg' ? 1568 : undefined),
       });
-      obs.screenshotBase64 = shot.base64;
-      obs.screenshotMimeType = shot.mimeType;
-      obs.redactionsPresent = shot.redactionsPresent;
+      finalObs.screenshotBase64 = shot.base64;
+      finalObs.screenshotMimeType = shot.mimeType;
+      finalObs.redactionsPresent = shot.redactionsPresent;
     }
-    return obs;
+    return finalObs;
   }
 
   async requestApproval(
@@ -1789,10 +1877,32 @@ export class BrowserCoreEngine {
                   captureUrl(url, ev.downloadRequest || 'download');
                 }
               };
+              const origRevokeObjectURL =
+                typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function'
+                  ? URL.revokeObjectURL.bind(URL)
+                  : null;
+              const deferredRevokes = [];
+              if (origRevokeObjectURL) {
+                URL.revokeObjectURL = (u) => {
+                  if (typeof u === 'string' && /^blob:/i.test(u)) {
+                    deferredRevokes.push(u);
+                    return;
+                  }
+                  origRevokeObjectURL(u);
+                };
+              }
               const cleanup = () => {
                 document.removeEventListener('click', onClick, true);
                 globalThis.navigation?.removeEventListener('navigate', onNavigate);
                 clearTimeout(timer);
+                if (origRevokeObjectURL) {
+                  URL.revokeObjectURL = origRevokeObjectURL;
+                  for (const u of deferredRevokes.splice(0)) {
+                    try {
+                      origRevokeObjectURL(u);
+                    } catch {}
+                  }
+                }
                 delete window.__batonDlCapture;
               };
               const timer = setTimeout(cleanup, ${installTtlMs});
@@ -1824,15 +1934,7 @@ export class BrowserCoreEngine {
           base64?: string;
         } | null = null;
 
-        while (Date.now() < deadline) {
-          if (dlEvent) {
-            capturedResult = {
-              url: (dlEvent as { url?: string; suggestedFilename?: string }).url,
-              suggestedFilename: (dlEvent as { url?: string; suggestedFilename?: string })
-                .suggestedFilename,
-            };
-            break;
-          }
+        const readDlResult = async () => {
           const poll = await this.transport
             .send<{
               result?: {
@@ -1853,11 +1955,44 @@ export class BrowserCoreEngine {
               targetSessionId,
             )
             .catch(() => undefined);
-          if (poll?.result?.value) {
+          return poll?.result?.value ?? null;
+        };
+
+        while (Date.now() < deadline) {
+          if (dlEvent) {
+            const evSnapshot = dlEvent as { url?: string; suggestedFilename?: string };
+            let inlineResult: {
+              url?: string;
+              suggestedFilename?: string;
+              base64?: string;
+              error?: string;
+            } | null = null;
+            if (/^blob:/i.test(evSnapshot.url ?? '')) {
+              const waitUntil = Date.now() + Math.min(1500, Math.max(0, deadline - Date.now()));
+              do {
+                const candidate = await readDlResult();
+                if (candidate) {
+                  inlineResult = candidate;
+                  break;
+                }
+                if (Date.now() >= waitUntil) break;
+                await sleep(40);
+              } while (Date.now() < waitUntil);
+            }
             capturedResult = {
-              url: poll.result.value.url,
-              suggestedFilename: poll.result.value.suggestedFilename,
-              base64: poll.result.value.base64,
+              url: inlineResult?.url ?? evSnapshot.url,
+              suggestedFilename:
+                inlineResult?.suggestedFilename ?? evSnapshot.suggestedFilename,
+              base64: inlineResult?.base64,
+            };
+            break;
+          }
+          const inlineResult = await readDlResult();
+          if (inlineResult) {
+            capturedResult = {
+              url: inlineResult.url,
+              suggestedFilename: inlineResult.suggestedFilename,
+              base64: inlineResult.base64,
             };
             break;
           }
@@ -1880,7 +2015,7 @@ export class BrowserCoreEngine {
         const url = capturedResult.url;
         const suggestedFilename = capturedResult.suggestedFilename;
 
-        if (!base64 && url) {
+        if (base64 === undefined && url) {
           if (url.startsWith('data:')) {
             const commaIdx = url.indexOf(',');
             if (commaIdx !== -1) {
@@ -1890,7 +2025,7 @@ export class BrowserCoreEngine {
                 ? body
                 : Buffer.from(decodeURIComponent(body), 'utf8').toString('base64');
             }
-          } else if (/^https?:\/\//i.test(url)) {
+          } else if (/^https?:\/\//i.test(url) || /^blob:/i.test(url)) {
             const fetchRes = await this.transport
               .send<{ result?: { value?: string | null } }>(
                 tabId,
@@ -1920,7 +2055,21 @@ export class BrowserCoreEngine {
           }
         }
 
-        const bytes = base64 ? Buffer.from(base64, 'base64').byteLength : undefined;
+        if (base64 === undefined) {
+          return {
+            receipt: {
+              kind: 'failed',
+              action: 'download',
+              tabId,
+              reason: 'download_unreadable',
+              suggestedFilename,
+              downloadUrl: url,
+              message: 'Download started but file bytes could not be captured.',
+            },
+          };
+        }
+
+        const bytes = Buffer.from(base64, 'base64').byteLength;
         const observation = options.observeAfter
           ? await this.observe(tabId, { includeScreenshot: false })
           : undefined;
@@ -2813,7 +2962,14 @@ export class BrowserCoreEngine {
 
   async capture(
     tabId: number,
-    options: { fullPage?: boolean; ref?: ElementRef; redactPasswords?: boolean } = {},
+    options: {
+      fullPage?: boolean;
+      ref?: ElementRef;
+      redactPasswords?: boolean;
+      format?: 'png' | 'jpeg';
+      quality?: number;
+      maxDimension?: number;
+    } = {},
   ) {
     await this.ensureAttached(tabId);
     const refEntry = options.ref ? this.refs.resolve(tabId, options.ref) : undefined;
@@ -2824,6 +2980,9 @@ export class BrowserCoreEngine {
       fullPage: options.fullPage,
       ref: refEntry,
       redactPasswords: options.redactPasswords,
+      format: options.format,
+      quality: options.quality,
+      maxDimension: options.maxDimension,
     });
   }
 
@@ -2835,10 +2994,180 @@ export class BrowserCoreEngine {
     return capturePdf(this.transport, tabId, options);
   }
 
+  async getConsole(
+    tabId: number,
+    options: { errorsOnly?: boolean; filter?: string; limit?: number; clear?: boolean } = {},
+  ): Promise<ConsoleEntry[]> {
+    await this.ensureAttached(tabId);
+    return this.diagnostics.getConsole(tabId, options);
+  }
+
+  async listNetwork(
+    tabId: number,
+    options: {
+      includeStatic?: boolean;
+      errorsOnly?: boolean;
+      filter?: string;
+      limit?: number;
+      clear?: boolean;
+    } = {},
+  ): Promise<NetworkEntrySummary[]> {
+    await this.ensureAttached(tabId);
+    return this.diagnostics.listNetwork(tabId, options);
+  }
+
+  async getNetworkDetail(
+    tabId: number,
+    requestId: number,
+    options: { includeBody?: boolean; includeAuthHeaders?: boolean; maxChars?: number } = {},
+  ): Promise<NetworkEntryDetail> {
+    await this.ensureAttached(tabId);
+    return this.diagnostics.getNetworkDetail(tabId, requestId, options);
+  }
+
+  async evalInPage(
+    tabId: number,
+    options: {
+      expression: string;
+      ref?: ElementRef;
+      timeoutMs?: number;
+      maxChars?: number;
+    },
+  ): Promise<EvalResult> {
+    await this.ensureAttached(tabId);
+    if (this.userPausedTabs.has(tabId)) {
+      return {
+        ok: false,
+        error:
+          'User is currently in control of this tab. Wait for user to click "Give Control Back" or switch tabs.',
+      };
+    }
+    const maxChars = Math.max(1, Math.min(options.maxChars ?? 10_000, 50_000));
+    const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? 10_000, 30_000));
+    const src = options.expression;
+
+    const serializerSnippet = `
+      const __safeSerialize = (val) => {
+        if (val === undefined) return { type: 'undefined', text: 'undefined' };
+        if (val === null) return { type: 'null', text: 'null' };
+        const t = typeof val;
+        if (t === 'string') return { type: 'string', text: val };
+        if (t === 'number' || t === 'boolean' || t === 'bigint') return { type: t, text: String(val) };
+        try {
+          const seen = new WeakSet();
+          const json = JSON.stringify(val, (_k, v) => {
+            if (typeof v === 'bigint') return v.toString();
+            if (v && typeof v === 'object') {
+              if (seen.has(v)) return '[Circular]';
+              seen.add(v);
+            }
+            return v;
+          });
+          return { type: Array.isArray(val) ? 'array' : t, text: json ?? String(val) };
+        } catch {
+          return { type: t, text: String(val) };
+        }
+      };
+    `;
+
+    let raw:
+      | {
+          result?: {
+            value?: { ok?: boolean; type?: string; text?: string; error?: string };
+          };
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
+        }
+      | undefined;
+
+    try {
+      if (options.ref) {
+        const refEntry = this.refs.resolve(tabId, options.ref);
+        if (!refEntry) {
+          return { ok: false, error: `Unknown or stale element ref "${options.ref}".` };
+        }
+        const objectId = await resolveElementObjectId(this.transport, tabId, refEntry);
+        if (!objectId) {
+          return { ok: false, error: `Element "${options.ref}" is no longer connected.` };
+        }
+        raw = await this.transport.send(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            functionDeclaration: `async function() {
+              ${serializerSnippet}
+              try {
+                const __fn = (${src}\n);
+                const __out = await (typeof __fn === 'function' ? __fn(this) : __fn);
+                return { ok: true, ...__safeSerialize(__out) };
+              } catch (err) {
+                return { ok: false, error: err && err.message ? String(err.message) : String(err) };
+              }
+            }`,
+            awaitPromise: true,
+            returnByValue: true,
+          },
+          refEntry.sessionId,
+        );
+      } else {
+        raw = await this.transport.send(tabId, 'Runtime.evaluate', {
+          expression: `(async () => {
+            ${serializerSnippet}
+            try {
+              const __fn = (${src}\n);
+              const __out = await (typeof __fn === 'function' ? __fn() : __fn);
+              return { ok: true, ...__safeSerialize(__out) };
+            } catch (err) {
+              return { ok: false, error: err && err.message ? String(err.message) : String(err) };
+            }
+          })()`,
+          awaitPromise: true,
+          returnByValue: true,
+          timeout: timeoutMs,
+        });
+      }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    if (raw?.exceptionDetails) {
+      return {
+        ok: false,
+        error:
+          raw.exceptionDetails.exception?.description ??
+          raw.exceptionDetails.text ??
+          'Evaluation failed',
+      };
+    }
+
+    const payload = raw?.result?.value;
+    if (!payload) {
+      return { ok: true, type: 'undefined', value: 'undefined' };
+    }
+    if (!payload.ok) {
+      return { ok: false, error: payload.error ?? 'Evaluation failed' };
+    }
+
+    const text = payload.text ?? '';
+    if (text.length > maxChars) {
+      return {
+        ok: true,
+        type: payload.type,
+        value: `${text.slice(0, maxChars)}\n… (truncated at ${maxChars} of ${text.length} chars)`,
+        truncated: true,
+      };
+    }
+    return {
+      ok: true,
+      type: payload.type,
+      value: text,
+    };
+  }
+
   async runProgram(
     tabId: number,
     steps: ProgramStep[],
-    options: { timeoutMs?: number; maxSteps?: number } = {},
+    options: { timeoutMs?: number; maxSteps?: number; observe?: ObserveMode } = {},
   ): Promise<ProgramResult> {
     await this.ensureAttached(tabId);
     return runPageProgram(this, tabId, steps, options);

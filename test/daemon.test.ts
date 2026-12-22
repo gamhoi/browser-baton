@@ -169,21 +169,33 @@ test('Shared daemon serves /health, rejects non-loopback Host & unauthorized /cl
     try {
       const [tools1, status1, status2] = await Promise.all([
         rpcCall(ws1, 2, 'tools/list'),
-        rpcCall(ws1, 3, 'tools/call', { name: 'browser_status', arguments: {} }),
-        rpcCall(ws2, 2, 'tools/call', { name: 'browser_status', arguments: {} }),
+        rpcCall(ws1, 3, 'tools/call', {
+          name: 'browser_tabs',
+          arguments: { action: 'status' },
+        }),
+        rpcCall(ws2, 2, 'tools/call', {
+          name: 'browser_tabs',
+          arguments: { action: 'status' },
+        }),
       ]);
 
       const toolNames = ((tools1.tools as Array<{ name: string }>) ?? []).map(
         (t) => t.name,
       );
-      assert.ok(toolNames.includes('browser_status'));
+      assert.equal(toolNames.length, 12);
+      assert.ok(toolNames.includes('browser_tabs'));
+      assert.ok(toolNames.includes('browser_act'));
+      assert.ok(toolNames.includes('browser_observe'));
+      assert.ok(toolNames.includes('browser_console'));
+      assert.ok(toolNames.includes('browser_network'));
+      assert.ok(toolNames.includes('browser_eval'));
       assert.ok(toolNames.includes('browser_upload'));
       assert.ok(toolNames.includes('browser_wait_for_resume'));
 
       const s1Text = ((status1.content as Array<{ text?: string }>) ?? [])[0]?.text ?? '';
       const s2Text = ((status2.content as Array<{ text?: string }>) ?? [])[0]?.text ?? '';
-      assert.equal(JSON.parse(s1Text).bridgePort, daemon.port);
-      assert.equal(JSON.parse(s2Text).bridgePort, daemon.port);
+      assert.equal(JSON.parse(s1Text).port, daemon.port);
+      assert.equal(JSON.parse(s2Text).port, daemon.port);
       assert.equal(JSON.parse(s1Text).serverVersion, SERVER_VERSION);
     } finally {
       ws1.close();

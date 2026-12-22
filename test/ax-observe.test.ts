@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { observePage } from '../src/core/ax-observe.js';
+import { computeObservationDelta, observePage, observePageWithLines } from '../src/core/ax-observe.js';
 import type { CdpTransport } from '../src/core/cdp.js';
 import { RefRegistry } from '../src/core/refs.js';
 
@@ -375,4 +375,124 @@ test('observePage strips zero-width chars and traverses OOPIF sessions with sess
   const e3 = refs.resolve(42, 'e3');
   assert.equal(e3?.sessionId, 'sess-oopif-1');
   assert.equal(e3?.backendNodeId, 888);
+});
+
+test('RefRegistry reuses stable refs on same navSeq and resets on navigation', () => {
+  const refs = new RefRegistry();
+
+  refs.beginSnapshot(1, 0);
+  const a1 = refs.register(1, { frameId: 'main', backendNodeId: 10, role: 'button', name: 'A' });
+  const b1 = refs.register(1, { frameId: 'main', backendNodeId: 20, role: 'button', name: 'B' });
+  assert.equal(a1, 'e1');
+  assert.equal(b1, 'e2');
+
+  // Same document: new node inserted before existing nodes still preserves old refs
+  refs.beginSnapshot(1, 0);
+  const c2 = refs.register(1, { frameId: 'main', backendNodeId: 30, role: 'link', name: 'New' });
+  const b2 = refs.register(1, { frameId: 'main', backendNodeId: 20, role: 'button', name: 'B' });
+  const a2 = refs.register(1, { frameId: 'main', backendNodeId: 10, role: 'button', name: 'A' });
+  assert.equal(c2, 'e3');
+  assert.equal(b2, 'e2');
+  assert.equal(a2, 'e1');
+
+  // New document (navSeq changed): resets back to e1
+  refs.beginSnapshot(1, 1);
+  const x = refs.register(1, { frameId: 'main', backendNodeId: 99, role: 'button', name: 'X' });
+  assert.equal(x, 'e1');
+});
+
+test('observePage supports interactive/full modes, query ancestor filtering, and scopeRef subtree while preserving outer refs', async () => {
+  const base = createMockTransport();
+  const richTransport: CdpTransport = {
+    ...base,
+    async send(tabId, method, params, sessionId) {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['outerBtn', 'form', 'staticIntro'] },
+            { nodeId: 'outerBtn', parentId: 'root', role: { value: 'button' }, name: { value: 'Outer Action' }, backendDOMNodeId: 10, childIds: [] },
+            { nodeId: 'staticIntro', parentId: 'root', role: { value: 'StaticText' }, name: { value: 'Welcome prose paragraph' }, childIds: [] },
+            { nodeId: 'form', parentId: 'root', role: { value: 'form' }, name: { value: 'Search Form' }, backendDOMNodeId: 20, childIds: ['innerInput', 'innerBtn'] },
+            { nodeId: 'innerInput', parentId: 'form', role: { value: 'textbox' }, name: { value: 'Keyword' }, backendDOMNodeId: 21, childIds: [] },
+            { nodeId: 'innerBtn', parentId: 'form', role: { value: 'button' }, name: { value: 'Find Flights' }, backendDOMNodeId: 22, childIds: [] },
+          ],
+        } as never;
+      }
+      return base.send(tabId, method, params, sessionId);
+    },
+  };
+
+  const refs = new RefRegistry();
+  const interactive = await observePage(richTransport, refs, 7, { navSeq: 0, mode: 'interactive' });
+  assert.ok(interactive.treeText.includes('Outer Action'));
+  assert.ok(!interactive.treeText.includes('Welcome prose paragraph'));
+
+  const full = await observePage(richTransport, refs, 7, { navSeq: 0, mode: 'full' });
+  assert.ok(full.treeText.includes('Welcome prose paragraph'));
+
+  const queried = await observePage(richTransport, refs, 7, {
+    navSeq: 0,
+    mode: 'interactive',
+    query: 'find flights',
+  });
+  assert.ok(queried.treeText.includes('form "Search Form"'));
+  assert.ok(queried.treeText.includes('Find Flights'));
+  assert.ok(!queried.treeText.includes('Outer Action'));
+
+  const formRef = refs.resolve(7, 'e2');
+  assert.equal(formRef?.backendNodeId, 20);
+  const scoped = await observePage(richTransport, refs, 7, {
+    navSeq: 0,
+    mode: 'interactive',
+    scopeRef: 'e2',
+  });
+  assert.ok(scoped.treeText.includes('Search Form'));
+  assert.ok(scoped.treeText.includes('Keyword'));
+  assert.ok(!scoped.treeText.includes('Outer Action'));
+  // Outer ref remains registered and resolvable
+  assert.equal(refs.resolve(7, 'e1')?.backendNodeId, 10);
+});
+
+test('computeObservationDelta handles unchanged, small delta, major fallback, and navigation reset', async () => {
+  const base = createMockTransport();
+  const refs = new RefRegistry();
+  const first = await observePageWithLines(base, refs, 42, { navSeq: 0, mode: 'interactive' });
+  const prev = { url: first.obs.url, navSeq: 0, lines: first.lines };
+
+  // Unchanged
+  const sameDelta = computeObservationDelta(prev, { obs: first.obs, navSeq: 0, lines: first.lines });
+  assert.equal(sameDelta.mode, 'delta');
+  assert.equal(sameDelta.treeText, '');
+  assert.equal(sameDelta.deltaSummary?.unchanged, true);
+
+  // Small delta (+1 added, ~1 changed, -0 removed)
+  const modifiedLines = [
+    '- button "Pay Now" [ref=e1] (disabled)',
+    first.lines[1],
+    '- menuitem "Express" [ref=e3]',
+  ];
+  const smallDelta = computeObservationDelta(prev, {
+    obs: { ...first.obs, treeText: modifiedLines.join('\n') },
+    navSeq: 0,
+    lines: modifiedLines,
+  });
+  assert.equal(smallDelta.mode, 'delta');
+  assert.equal(smallDelta.deltaSummary?.unchanged, false);
+  assert.equal(smallDelta.deltaSummary?.added, 1);
+  assert.equal(smallDelta.deltaSummary?.changed, 1);
+  assert.ok(smallDelta.treeText.includes('+ menuitem "Express" [ref=e3]'));
+  assert.ok(smallDelta.treeText.includes('~ button "Pay Now" [ref=e1] (disabled)'));
+
+  // Major change fallback (>45% and >20 changed lines)
+  const hugeLines = Array.from({ length: 60 }, (_, i) => `- button "Item ${i}" [ref=e${i + 10}]`);
+  const fallback = computeObservationDelta(prev, {
+    obs: { ...first.obs, treeText: hugeLines.join('\n') },
+    navSeq: 0,
+    lines: hugeLines,
+  });
+  assert.equal(fallback.mode, 'interactive');
+
+  // Navigation reset
+  const navReset = computeObservationDelta(prev, { obs: first.obs, navSeq: 1, lines: first.lines });
+  assert.equal(navReset.mode, 'interactive');
 });

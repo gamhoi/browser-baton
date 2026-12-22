@@ -7,12 +7,34 @@ export interface CaptureOptions {
   ref?: RefEntry;
   redactPasswords?: boolean;
   waitForImagesMs?: number;
+  format?: 'png' | 'jpeg';
+  quality?: number;
+  maxDimension?: number;
 }
 
 export interface CaptureResult {
   base64: string;
-  mimeType: 'image/png';
+  mimeType: 'image/png' | 'image/jpeg';
   redactionsPresent: boolean;
+  width?: number;
+  height?: number;
+}
+
+interface LayoutMetricsForCapture {
+  cssVisualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  visualViewport?: {
+    pageX?: number;
+    pageY?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  };
+  cssContentSize?: { width?: number; height?: number };
+  contentSize?: { width?: number; height?: number };
 }
 
 export async function captureScreenshot(
@@ -66,6 +88,10 @@ export async function captureScreenshot(
       .catch(() => {});
   }
 
+  const format = options.format ?? 'png';
+  const quality = format === 'jpeg' ? Math.max(10, Math.min(100, options.quality ?? 80)) : undefined;
+  const maxDimension = options.maxDimension;
+
   let clip:
     | { x: number; y: number; width: number; height: number; scale: number }
     | undefined;
@@ -91,8 +117,34 @@ export async function captureScreenshot(
         .catch(() => undefined);
       const rect = rectRes?.result?.value;
       if (rect) {
-        clip = { ...rect, scale: 1 };
+        const longest = Math.max(rect.width, rect.height);
+        const scale =
+          maxDimension && longest > 0 ? Math.min(1, maxDimension / longest) : 1;
+        clip = { ...rect, scale };
       }
+    }
+  } else if (maxDimension && maxDimension > 0) {
+    const metrics = await transport
+      .send<LayoutMetricsForCapture>(tabId, 'Page.getLayoutMetrics')
+      .catch(() => undefined);
+    const vv = metrics?.cssVisualViewport ?? metrics?.visualViewport;
+    const cs = metrics?.cssContentSize ?? metrics?.contentSize;
+    if (options.fullPage && cs?.width && cs?.height) {
+      const width = Math.max(1, cs.width);
+      const height = Math.max(1, Math.min(cs.height, 16_384));
+      const longest = Math.max(width, height);
+      clip = { x: 0, y: 0, width, height, scale: Math.min(1, maxDimension / longest) };
+    } else if (vv?.clientWidth && vv?.clientHeight) {
+      const width = Math.max(1, vv.clientWidth);
+      const height = Math.max(1, vv.clientHeight);
+      const longest = Math.max(width, height);
+      clip = {
+        x: Math.max(0, vv.pageX ?? 0),
+        y: Math.max(0, vv.pageY ?? 0),
+        width,
+        height,
+        scale: Math.min(1, maxDimension / longest),
+      };
     }
   }
 
@@ -126,15 +178,22 @@ export async function captureScreenshot(
       tabId,
       'Page.captureScreenshot',
       {
-        format: 'png',
-        ...(options.fullPage ? { captureBeyondViewport: true } : {}),
+        format,
+        ...(quality !== undefined ? { quality } : {}),
+        ...(options.fullPage || options.ref ? { captureBeyondViewport: true } : {}),
         ...(clip ? { clip } : {}),
       },
     );
     return {
       base64: shot.data,
-      mimeType: 'image/png',
+      mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
       redactionsPresent,
+      ...(clip
+        ? {
+            width: Math.max(1, Math.round(clip.width * clip.scale)),
+            height: Math.max(1, Math.round(clip.height * clip.scale)),
+          }
+        : {}),
     };
   } finally {
     if (redactionsPresent) {
@@ -160,6 +219,7 @@ export async function captureScreenshot(
 export interface PdfCaptureOptions {
   printBackground?: boolean;
   preferCssPageSize?: boolean;
+  landscape?: boolean;
 }
 
 export interface PdfCaptureResult {
@@ -176,6 +236,7 @@ export async function capturePdf(
   const res = await transport.send<{ data: string }>(tabId, 'Page.printToPDF', {
     printBackground: options.printBackground ?? true,
     preferCSSPageSize: options.preferCssPageSize ?? false,
+    ...(options.landscape !== undefined ? { landscape: options.landscape } : {}),
   });
   return {
     base64: res.data,
