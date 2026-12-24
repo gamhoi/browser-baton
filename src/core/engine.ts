@@ -388,6 +388,7 @@ export class BrowserCoreEngine {
       fullPage?: boolean;
       maxDepth?: number;
       maxLines?: number;
+      maxChars?: number;
       offsetLines?: number;
       mode?: 'interactive' | 'full' | 'delta';
       query?: string;
@@ -406,6 +407,7 @@ export class BrowserCoreEngine {
     const { obs, lines } = await observePageWithLines(this.transport, this.refs, tabId, {
       maxDepth: options.maxDepth,
       maxLines: options.maxLines,
+      maxChars: options.maxChars,
       offsetLines: options.offsetLines,
       navSeq,
       mode: treeMode,
@@ -436,6 +438,9 @@ export class BrowserCoreEngine {
       this.lastObservedByTab.set(tabId, {
         url: obs.url,
         navSeq,
+        scrollY: obs.viewport.scrollY,
+        pixelWidth: obs.viewport.pixelWidth,
+        pixelHeight: obs.viewport.pixelHeight,
         lines,
       });
     }

@@ -61,6 +61,8 @@ export interface ObservationDeltaSummary {
   changed: number;
   removed: number;
   unchanged: boolean;
+  urlChanged?: boolean;
+  viewportChanged?: boolean;
 }
 
 export interface ConsoleEntry {

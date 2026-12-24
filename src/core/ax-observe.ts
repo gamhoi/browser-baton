@@ -195,6 +195,7 @@ function formatAttrString(
 export interface ObservePageOptions {
   maxDepth?: number;
   maxLines?: number;
+  maxChars?: number;
   offsetLines?: number;
   navSeq?: number;
   mode?: ObserveTreeMode;
@@ -211,6 +212,9 @@ export interface PageProbeResult {
 export interface ObservedSnapshotBaseline {
   url: string;
   navSeq: number;
+  scrollY: number;
+  pixelWidth: number;
+  pixelHeight: number;
   lines: string[];
 }
 
@@ -395,11 +399,17 @@ export function computeObservationDelta(
     if (count > currCount) removed += count - currCount;
   }
 
+  const urlChanged = prev.url !== curr.obs.url;
+  const viewportChanged =
+    prev.scrollY !== curr.obs.viewport.scrollY ||
+    prev.pixelWidth !== curr.obs.viewport.pixelWidth ||
+    prev.pixelHeight !== curr.obs.viewport.pixelHeight;
+
   if (
     added.length === 0 &&
     changed.length === 0 &&
     removed === 0 &&
-    prev.url === curr.obs.url
+    !urlChanged
   ) {
     return {
       ...curr.obs,
@@ -408,7 +418,14 @@ export function computeObservationDelta(
       totalLines: 0,
       truncated: false,
       nextOffset: undefined,
-      deltaSummary: { added: 0, changed: 0, removed: 0, unchanged: true },
+      deltaSummary: {
+        added: 0,
+        changed: 0,
+        removed: 0,
+        unchanged: true,
+        urlChanged,
+        viewportChanged,
+      },
     };
   }
 
@@ -431,6 +448,8 @@ export function computeObservationDelta(
         changed: changed.length,
         removed,
         unchanged: false,
+        urlChanged,
+        viewportChanged,
       },
     };
   }
@@ -503,6 +522,7 @@ export async function observePageWithLines(
 ): Promise<{ obs: ObservationResult; lines: string[]; scopeFound?: boolean }> {
   const maxDepth = options.maxDepth ?? 16;
   const maxLines = Math.max(1, options.maxLines ?? 450);
+  const maxChars = Math.max(200, Math.min(options.maxChars ?? 10_000, 75_000));
   const offsetLines = Math.max(0, options.offsetLines ?? 0);
   const mode: ObserveTreeMode = options.mode ?? 'full';
   const hasFilter = Boolean(options.query?.trim() || options.scopeRef);
@@ -817,13 +837,23 @@ export async function observePageWithLines(
   const signals = pageMeta?.result?.value?.signals ?? [];
 
   const totalLines = filteredLines.length;
-  const sliced = filteredLines.slice(offsetLines, offsetLines + maxLines);
-  const truncated = offsetLines + maxLines < totalLines;
-  const nextOffset = truncated ? offsetLines + maxLines : undefined;
+  const windowLines = filteredLines.slice(offsetLines, offsetLines + maxLines);
+  const sliced: string[] = [];
+  let usedChars = 0;
+  for (const line of windowLines) {
+    const extra = sliced.length > 0 ? line.length + 1 : line.length;
+    if (sliced.length > 0 && usedChars + extra > maxChars) {
+      break;
+    }
+    sliced.push(line);
+    usedChars += extra;
+  }
+  const truncated = offsetLines + sliced.length < totalLines;
+  const nextOffset = truncated ? offsetLines + sliced.length : undefined;
 
   if (truncated) {
     sliced.push(
-      `... [truncated: showing lines ${offsetLines + 1}-${offsetLines + sliced.length} of ${totalLines}; pass offsetLines=${nextOffset} to continue]`,
+      `... [truncated: lines ${offsetLines + 1}-${nextOffset} of ${totalLines}; pass offsetLines=${nextOffset} or query="..." to narrow]`,
     );
   }
 

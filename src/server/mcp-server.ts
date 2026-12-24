@@ -26,19 +26,23 @@ function formatObservationText(obs: ObservationResult): string {
     obs.signals.length > 0
       ? ` | Signals: ${obs.signals.map((s) => s.kind).join(', ')}`
       : '';
-  const header = `Tab ${obs.tabId} | ${obs.title || '(untitled)'} | ${obs.url}\nViewport ${obs.viewport.pixelWidth}x${obs.viewport.pixelHeight} scrollY=${obs.viewport.scrollY}/${obs.viewport.scrollMaxY} dpr=${obs.viewport.deviceScaleFactor} | gen=${obs.generation} refs=${obs.refCount}${signalText}`;
 
   if (obs.mode === 'delta') {
-    if (obs.deltaSummary?.unchanged) {
-      return `${header}\nDelta: unchanged`;
-    }
     const ds = obs.deltaSummary;
+    const extras: string[] = [];
+    if (ds?.urlChanged) extras.push(obs.url);
+    if (ds?.viewportChanged) extras.push(`scrollY=${obs.viewport.scrollY}/${obs.viewport.scrollMaxY}`);
+    const extraText = extras.length > 0 ? ` | ${extras.join(' | ')}` : '';
+    if (ds?.unchanged) {
+      return `Delta (gen=${obs.generation}, unchanged)${extraText}${signalText}`;
+    }
     const summary = ds
       ? `+${ds.added} ~${ds.changed} -${ds.removed}`
       : 'changed';
-    return `${header}\nDelta (${summary}):\n${obs.treeText}`;
+    return `Delta (gen=${obs.generation}, ${summary})${extraText}${signalText}\n${obs.treeText}`;
   }
 
+  const header = `Tab ${obs.tabId} | ${obs.title || '(untitled)'} | ${obs.url}\nViewport ${obs.viewport.pixelWidth}x${obs.viewport.pixelHeight} scrollY=${obs.viewport.scrollY}/${obs.viewport.scrollMaxY} dpr=${obs.viewport.deviceScaleFactor} | gen=${obs.generation} refs=${obs.refCount}${signalText}`;
   return `${header}\n${obs.treeText || '(empty)'}`;
 }
 
@@ -330,7 +334,7 @@ export function createBrowserMcpServer(
   // 3. browser_observe
   server.tool(
     'browser_observe',
-    'AXTree with stable refs (interactive default; supports query, scopeRef, delta).',
+    'AXTree with stable refs (interactive default; query, scopeRef, delta).',
     {
       tabId: z.number().int().optional(),
       mode: z.enum(['interactive', 'full', 'delta']).optional(),
@@ -338,6 +342,7 @@ export function createBrowserMcpServer(
       scopeRef: z.string().optional(),
       maxDepth: z.number().int().positive().optional(),
       maxLines: z.number().int().positive().optional(),
+      maxChars: z.number().int().positive().optional(),
       offsetLines: z.number().int().min(0).optional(),
       includeScreenshot: z.boolean().optional(),
       fullPage: z.boolean().optional(),
@@ -349,6 +354,7 @@ export function createBrowserMcpServer(
       scopeRef,
       maxDepth,
       maxLines,
+      maxChars,
       offsetLines,
       includeScreenshot,
       fullPage,
@@ -360,6 +366,7 @@ export function createBrowserMcpServer(
         scopeRef,
         maxDepth,
         maxLines,
+        maxChars,
         offsetLines,
         includeScreenshot,
         fullPage,

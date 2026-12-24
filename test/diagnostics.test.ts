@@ -290,7 +290,9 @@ test('TabDiagnosticsTracker getAlertsSince is zero-noise when clean, ignores fav
   assert.ok(alert);
   assert.equal(alert.errorCount, 1);
   assert.equal(alert.failedRequestCount, 1);
-  assert.ok(alert.summary.includes('POST /api/pay -> 502'));
+  assert.equal(alert.summary, '1 error, 1 failed req (502 POST /api/pay)');
+  assert.ok(!alert.summary.includes('?'));
+  assert.ok(!alert.summary.includes('Call browser_console'));
 
   // Subsequent watermark after errors is clean again
   const wm1 = tracker.snapshotWatermark(1);

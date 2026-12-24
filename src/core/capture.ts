@@ -92,6 +92,19 @@ export async function captureScreenshot(
   const quality = format === 'jpeg' ? Math.max(10, Math.min(100, options.quality ?? 80)) : undefined;
   const maxDimension = options.maxDimension;
 
+  let dpr = 1;
+  if (maxDimension && maxDimension > 0) {
+    const dprRes = await transport
+      .send<{ result?: { value?: unknown } }>(tabId, 'Runtime.evaluate', {
+        expression: 'window.devicePixelRatio || 1',
+        returnByValue: true,
+      })
+      .catch(() => undefined);
+    if (typeof dprRes?.result?.value === 'number' && dprRes.result.value > 0) {
+      dpr = dprRes.result.value;
+    }
+  }
+
   let clip:
     | { x: number; y: number; width: number; height: number; scale: number }
     | undefined;
@@ -119,7 +132,7 @@ export async function captureScreenshot(
       if (rect) {
         const longest = Math.max(rect.width, rect.height);
         const scale =
-          maxDimension && longest > 0 ? Math.min(1, maxDimension / longest) : 1;
+          maxDimension && longest > 0 ? Math.min(1, maxDimension / (longest * dpr)) : 1;
         clip = { ...rect, scale };
       }
     }
@@ -133,7 +146,13 @@ export async function captureScreenshot(
       const width = Math.max(1, cs.width);
       const height = Math.max(1, Math.min(cs.height, 16_384));
       const longest = Math.max(width, height);
-      clip = { x: 0, y: 0, width, height, scale: Math.min(1, maxDimension / longest) };
+      clip = {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        scale: Math.min(1, maxDimension / (longest * dpr)),
+      };
     } else if (vv?.clientWidth && vv?.clientHeight) {
       const width = Math.max(1, vv.clientWidth);
       const height = Math.max(1, vv.clientHeight);
@@ -143,7 +162,7 @@ export async function captureScreenshot(
         y: Math.max(0, vv.pageY ?? 0),
         width,
         height,
-        scale: Math.min(1, maxDimension / longest),
+        scale: Math.min(1, maxDimension / (longest * dpr)),
       };
     }
   }
@@ -184,16 +203,20 @@ export async function captureScreenshot(
         ...(clip ? { clip } : {}),
       },
     );
+    const buf = Buffer.from(shot.data, 'base64');
+    const parsedDims = readImageDimensions(buf, format);
     return {
       base64: shot.data,
       mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
       redactionsPresent,
-      ...(clip
-        ? {
-            width: Math.max(1, Math.round(clip.width * clip.scale)),
-            height: Math.max(1, Math.round(clip.height * clip.scale)),
-          }
-        : {}),
+      ...(parsedDims
+        ? parsedDims
+        : clip
+          ? {
+              width: Math.max(1, Math.round(clip.width * clip.scale * dpr)),
+              height: Math.max(1, Math.round(clip.height * clip.scale * dpr)),
+            }
+          : {}),
     };
   } finally {
     if (redactionsPresent) {
@@ -214,6 +237,44 @@ export async function captureScreenshot(
         .catch(() => {});
     }
   }
+}
+
+function readImageDimensions(
+  buf: Buffer,
+  format: 'png' | 'jpeg',
+): { width: number; height: number } | null {
+  if (format === 'png') {
+    if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return {
+        width: buf.readUInt32BE(16),
+        height: buf.readUInt32BE(20),
+      };
+    }
+    return null;
+  }
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 9 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset++;
+      continue;
+    }
+    const marker = buf[offset + 1];
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const len = buf.readUInt16BE(offset + 2);
+    if (len < 2 || offset + 2 + len > buf.length) break;
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      return {
+        height: buf.readUInt16BE(offset + 5),
+        width: buf.readUInt16BE(offset + 7),
+      };
+    }
+    offset += 2 + len;
+  }
+  return null;
 }
 
 export interface PdfCaptureOptions {

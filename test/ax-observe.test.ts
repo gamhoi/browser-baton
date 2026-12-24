@@ -457,7 +457,14 @@ test('computeObservationDelta handles unchanged, small delta, major fallback, an
   const base = createMockTransport();
   const refs = new RefRegistry();
   const first = await observePageWithLines(base, refs, 42, { navSeq: 0, mode: 'interactive' });
-  const prev = { url: first.obs.url, navSeq: 0, lines: first.lines };
+  const prev = {
+    url: first.obs.url,
+    navSeq: 0,
+    scrollY: first.obs.viewport.scrollY,
+    pixelWidth: first.obs.viewport.pixelWidth,
+    pixelHeight: first.obs.viewport.pixelHeight,
+    lines: first.lines,
+  };
 
   // Unchanged
   const sameDelta = computeObservationDelta(prev, { obs: first.obs, navSeq: 0, lines: first.lines });
@@ -495,4 +502,64 @@ test('computeObservationDelta handles unchanged, small delta, major fallback, an
   // Navigation reset
   const navReset = computeObservationDelta(prev, { obs: first.obs, navSeq: 1, lines: first.lines });
   assert.equal(navReset.mode, 'interactive');
+});
+
+test('observePage enforces maxChars line-boundary truncation and reports urlChanged/viewportChanged delta flags', async () => {
+  const base = createMockTransport();
+  const manyNodes = Array.from({ length: 20 }, (_, i) => ({
+    nodeId: `b${i}`,
+    parentId: 'root',
+    role: { value: 'button' },
+    name: { value: `Action Button Number ${i} With Extra Description` },
+    backendDOMNodeId: 100 + i,
+    childIds: [],
+  }));
+  const manyTransport: CdpTransport = {
+    ...base,
+    async send(tabId, method, params, sessionId) {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: manyNodes.map((n) => n.nodeId) },
+            ...manyNodes,
+          ],
+        } as never;
+      }
+      return base.send(tabId, method, params, sessionId);
+    },
+  };
+
+  const refs = new RefRegistry();
+  const capped = await observePageWithLines(manyTransport, refs, 42, {
+    navSeq: 0,
+    mode: 'interactive',
+    maxChars: 240,
+  });
+  assert.equal(capped.obs.truncated, true);
+  assert.ok(capped.obs.nextOffset !== undefined && capped.obs.nextOffset < 20);
+  assert.ok(capped.obs.treeText.includes('pass offsetLines='));
+
+  const prev = {
+    url: capped.obs.url,
+    navSeq: 0,
+    scrollY: capped.obs.viewport.scrollY,
+    pixelWidth: capped.obs.viewport.pixelWidth,
+    pixelHeight: capped.obs.viewport.pixelHeight,
+    lines: capped.lines,
+  };
+  const scrolled = computeObservationDelta(prev, {
+    obs: { ...capped.obs, viewport: { ...capped.obs.viewport, scrollY: 500 } },
+    navSeq: 0,
+    lines: capped.lines,
+  });
+  assert.equal(scrolled.deltaSummary?.unchanged, true);
+  assert.equal(scrolled.deltaSummary?.urlChanged, false);
+  assert.equal(scrolled.deltaSummary?.viewportChanged, true);
+
+  const urlMoved = computeObservationDelta(prev, {
+    obs: { ...capped.obs, url: 'https://shop.example.com/step2' },
+    navSeq: 0,
+    lines: capped.lines,
+  });
+  assert.equal(urlMoved.deltaSummary?.urlChanged, true);
 });

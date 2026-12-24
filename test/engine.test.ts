@@ -1374,6 +1374,47 @@ test('evalInPage awaits async IIFE/Promise expressions and respects small maxCha
   assert.ok(truncRes.value?.startsWith(`${'A'.repeat(20)}\n… (truncated at 20 of 100 chars)`));
 });
 
+test('capture divides scale by devicePixelRatio on Retina screens so physical pixels stay <= maxDimension', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let capturedClip: { width: number; height: number; scale: number } | undefined;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('devicePixelRatio')) {
+      return { result: { value: 2 } } as never;
+    }
+    if (method === 'Page.getLayoutMetrics') {
+      return {
+        cssVisualViewport: {
+          pageX: 0,
+          pageY: 0,
+          clientWidth: 1392,
+          clientHeight: 693,
+        },
+        cssContentSize: { width: 1392, height: 1800 },
+      } as never;
+    }
+    if (method === 'Page.captureScreenshot') {
+      capturedClip = params?.clip as { width: number; height: number; scale: number } | undefined;
+      return { data: Buffer.from('synthetic-jpeg').toString('base64') } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  const res = await engine.capture(1, {
+    format: 'jpeg',
+    quality: 80,
+    maxDimension: 1568,
+    redactPasswords: false,
+  });
+  assert.ok(capturedClip);
+  const expectedScale = 1568 / (1392 * 2);
+  assert.ok(Math.abs(capturedClip.scale - expectedScale) < 0.0001);
+  assert.equal(res.mimeType, 'image/jpeg');
+  assert.equal(res.width, 1568);
+  assert.ok((res.height ?? 0) <= 1568);
+});
+
 test('uploadFiles restricts upward sibling traversal to interactive triggers and stops at container boundaries', async () => {
   const base = createEngineMockTransport({ uploadProbeMode: 'direct' });
   const origSend = base.transport.send.bind(base.transport);

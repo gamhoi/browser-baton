@@ -178,7 +178,7 @@ function createMcpHarness() {
   const bridge = {
     isConnected: () => true,
     getPort: () => 9333,
-    getExtensionVersion: () => '0.6.0',
+    getExtensionVersion: () => '0.6.1',
   } as unknown as ExtensionBridgeServer;
 
   return {
@@ -249,7 +249,9 @@ test('MCP server exposes 12 consolidated tools under 8000 schema chars with auto
       .map((c) => c.text ?? '')
       .join('\n');
     assert.ok(actText.includes('✓ click'));
-    assert.ok(actText.includes('Delta (+1 ~1 -0)'));
+    assert.ok(actText.includes('Delta (gen=2, +1 ~1 -0)'));
+    assert.ok(!actText.includes('Tab 1 |'));
+    assert.ok(!actText.includes('Viewport '));
     assert.ok(actText.includes('+ menuitem "Export CSV" [ref=e2]'));
     assert.ok(!actText.includes('⚠'));
 
@@ -282,7 +284,7 @@ test('MCP server exposes 12 consolidated tools under 8000 schema chars with auto
       arguments: { tabId: 1, steps: [{ op: 'click', ref: 'e1' }] },
     });
     const actErrText = ((actErrRes.content as Array<{ text?: string }>)[0]?.text) ?? '';
-    assert.ok(actErrText.includes('⚠ 1 console/uncaught error'));
+    assert.ok(actErrText.includes('⚠ 1 error'));
 
     // browser_capture defaults to jpeg scaled to <=1568px
     const capRes = await client.callTool({

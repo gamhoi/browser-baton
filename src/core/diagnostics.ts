@@ -181,10 +181,11 @@ function isFavicon404(url: string, status?: number): boolean {
 function shortPath(url: string): string {
   try {
     const u = new URL(url);
-    const p = `${u.pathname}${u.search}`;
-    return p.length > 60 ? `${p.slice(0, 57)}…` : p || '/';
+    const p = u.pathname || '/';
+    return p.length > 32 ? `${p.slice(0, 29)}…` : p;
   } catch {
-    return url.length > 60 ? `${url.slice(0, 57)}…` : url;
+    const noQuery = url.split('?')[0] ?? url;
+    return noQuery.length > 32 ? `${noQuery.slice(0, 29)}…` : noQuery;
   }
 }
 
@@ -405,14 +406,16 @@ export class TabDiagnosticsTracker {
 
     const parts: string[] = [];
     if (newErrors.length > 0) {
-      parts.push(
-        `${newErrors.length} console/uncaught error${newErrors.length > 1 ? 's' : ''}`,
-      );
+      parts.push(`${newErrors.length} error${newErrors.length > 1 ? 's' : ''}`);
     }
     if (newFailed.length > 0) {
       const sample = newFailed
         .slice(0, 2)
-        .map((n) => `#${n.id} ${n.method} ${shortPath(n.url)} -> ${n.status ?? n.failed}`)
+        .map((n) =>
+          n.status !== undefined
+            ? `${n.status} ${n.method} ${shortPath(n.url)}`
+            : n.failed || `err ${shortPath(n.url)}`,
+        )
         .join(', ');
       parts.push(
         `${newFailed.length} failed req${newFailed.length > 1 ? 's' : ''} (${sample})`,
@@ -422,7 +425,7 @@ export class TabDiagnosticsTracker {
     return {
       errorCount: newErrors.length,
       failedRequestCount: newFailed.length,
-      summary: `${parts.join(', ')}. Call browser_console/browser_network for details.`,
+      summary: parts.join(', '),
     };
   }
 
