@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { CdpEventListener, CdpTransport } from '../src/core/cdp.js';
 import { BrowserCoreEngine } from '../src/core/engine.js';
+import { clickAtPoint, hoverAtPoint } from '../src/core/input.js';
 
 function createEngineMockTransport(opts: {
   urlAfterClick?: string;
@@ -1478,4 +1480,332 @@ test('uploadFiles supports viewport (x, y) targeting for bare dropzones without 
   assert.equal(res.kind, 'finished');
   assert.equal(usedElementFromPoint, true);
   assert.equal(releasedHitObj, true);
+});
+
+test('download follows Page.windowOpen to popup tab download, installs formdata shadow listeners, and closes popup', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  const origHostCall = base.transport.hostCall.bind(base.transport);
+  let emitEvent:
+    | ((ev: { tabId: number; method: string; params?: Record<string, unknown> }) => void)
+    | undefined;
+  const origOnEvent = base.transport.onEvent?.bind(base.transport);
+  base.transport.onEvent = (listener) => {
+    emitEvent = listener;
+    return origOnEvent ? origOnEvent(listener) : () => {};
+  };
+
+  let popupCreated = false;
+  const attachedTabs: number[] = [];
+  const closedTabs: number[] = [];
+  const activatedTabs: number[] = [];
+  let installExpr = '';
+  let cleanupExpr = '';
+  const payload = Buffer.from('popup-file-bytes').toString('base64');
+
+  base.transport.hostCall = async (method, params) => {
+    if (method === 'tabs.list') {
+      const tabs = [{ tabId: 1, title: 'Main', url: 'https://example.com', active: true, attached: true }];
+      if (popupCreated) {
+        tabs.push({ tabId: 2, title: 'Popup', url: 'https://example.com/export', active: true, attached: false });
+      }
+      return tabs;
+    }
+    if (method === 'tabs.attach') {
+      const id = Number((params as { tabId?: number })?.tabId);
+      attachedTabs.push(id);
+      if (id === 2) {
+        setTimeout(() => {
+          emitEvent?.({
+            tabId: 2,
+            method: 'Page.downloadWillBegin',
+            params: { url: 'https://example.com/export.csv', suggestedFilename: 'export.csv' },
+          });
+        }, 10);
+      }
+      return {};
+    }
+    if (method === 'tabs.close') {
+      closedTabs.push(Number((params as { tabId?: number })?.tabId));
+      return {};
+    }
+    if (method === 'tabs.activate') {
+      activatedTabs.push(Number((params as { tabId?: number })?.tabId));
+      return {};
+    }
+    return origHostCall(method, params);
+  };
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('__batonDlFormSubmitted') && expr.includes('createTreeWalker')) {
+        installExpr = expr;
+        return {} as never;
+      }
+      if (expr.includes('__batonDlCapture.cleanup') && !expr.includes('createTreeWalker')) {
+        cleanupExpr = expr;
+        return {} as never;
+      }
+      if (expr.includes('window.__batonDlResult || null')) {
+        return { result: { value: null } } as never;
+      }
+      if (expr.includes('Boolean(window.__batonDlFormSubmitted)')) {
+        return { result: { value: false } } as never;
+      }
+      if (expr.includes('fetch(u, { credentials')) {
+        assert.equal(tabId, 2);
+        return { result: { value: payload } } as never;
+      }
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      popupCreated = true;
+      emitEvent?.({
+        tabId: 1,
+        method: 'Page.windowOpen',
+        params: { url: 'https://example.com/export' },
+      });
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.download(1, { ref: 'e1', timeoutMs: 3000 });
+
+  assert.equal(res.receipt.kind, 'finished');
+  assert.equal(res.suggestedFilename, 'export.csv');
+  assert.equal(res.base64, payload);
+  assert.ok(attachedTabs.includes(2));
+  assert.ok(closedTabs.includes(2));
+  assert.ok(activatedTabs.includes(1));
+  assert.ok(installExpr.includes("'formdata'"));
+  assert.ok(installExpr.includes('shadowRoot'));
+  assert.ok(installExpr.includes('20000'));
+  assert.ok(cleanupExpr.includes('delete window.__batonDlFormSubmitted'));
+});
+
+test('download falls back to Node fetch with CDP cookies on cross-origin failure and closes popup tab', async () => {
+  let receivedCookie: string | undefined;
+  let receivedReferer: string | undefined;
+  const bodyText = 'cross-origin-payload-19b';
+  const server = http.createServer((req, res) => {
+    receivedCookie = req.headers.cookie;
+    receivedReferer = req.headers.referer;
+    res.writeHead(200, {
+      'content-type': 'text/plain',
+      'content-disposition': 'attachment; filename="cross_origin.txt"',
+    });
+    res.end(bodyText);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const fileUrl = `http://127.0.0.1:${address.port}/files/abc`;
+
+  try {
+    const base = createEngineMockTransport({});
+    const origSend = base.transport.send.bind(base.transport);
+    const origHostCall = base.transport.hostCall.bind(base.transport);
+    let emitEvent:
+      | ((ev: { tabId: number; method: string; params?: Record<string, unknown> }) => void)
+      | undefined;
+    const origOnEvent = base.transport.onEvent?.bind(base.transport);
+    base.transport.onEvent = (listener) => {
+      emitEvent = listener;
+      return origOnEvent ? origOnEvent(listener) : () => {};
+    };
+
+    let popupCreated = false;
+    const closedTabs: number[] = [];
+    const activatedTabs: number[] = [];
+
+    base.transport.hostCall = async (method, params) => {
+      if (method === 'tabs.list') {
+        const tabs = [{ tabId: 1, title: 'Main', url: 'https://app.example.com/demo', active: true, attached: true }];
+        if (popupCreated) {
+          tabs.push({ tabId: 9, title: 'Download', url: fileUrl, active: true, attached: false });
+        }
+        return tabs;
+      }
+      if (method === 'tabs.attach') {
+        return {};
+      }
+      if (method === 'tabs.close') {
+        closedTabs.push(Number((params as { tabId?: number })?.tabId));
+        return {};
+      }
+      if (method === 'tabs.activate') {
+        activatedTabs.push(Number((params as { tabId?: number })?.tabId));
+        return {};
+      }
+      return origHostCall(method, params);
+    };
+
+    base.transport.send = async (tabId, method, params, sessionId) => {
+      if (method === 'Network.getCookies') {
+        return { cookies: [{ name: 'sid', value: 'token123' }] } as never;
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('fetch(u, { credentials')) {
+          return { result: { value: null } } as never;
+        }
+        if (expr === 'location.href') {
+          return { result: { value: 'https://app.example.com/demo' } } as never;
+        }
+        if (expr.includes('window.__batonDlResult || null')) {
+          return { result: { value: null } } as never;
+        }
+        if (expr.includes('Boolean(window.__batonDlFormSubmitted)')) {
+          return { result: { value: false } } as never;
+        }
+      }
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+        popupCreated = true;
+        emitEvent?.({
+          tabId: 1,
+          method: 'Page.windowOpen',
+          params: { url: fileUrl },
+        });
+      }
+      return origSend(tabId, method, params, sessionId);
+    };
+
+    const engine = new BrowserCoreEngine(base.transport);
+    await engine.observe(1);
+    const res = await engine.download(1, { ref: 'e1', timeoutMs: 3000 });
+
+    assert.equal(res.receipt.kind, 'finished');
+    assert.equal(res.suggestedFilename, 'cross_origin.txt');
+    assert.equal(Buffer.from(res.base64 ?? '', 'base64').toString('utf8'), bodyText);
+    assert.equal(receivedCookie, 'sid=token123');
+    assert.equal(receivedReferer, 'https://app.example.com/demo');
+    assert.ok(closedTabs.includes(9));
+    assert.ok(activatedTabs.includes(1));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('clickAtPoint and hoverAtPoint skip overlay.pointer when sessionId indicates an OOPIF child frame', async () => {
+  const base = createEngineMockTransport({});
+  await clickAtPoint(base.transport, 1, { x: 40, y: 20 }, { x: 0, y: 0 }, {
+    motionProfile: 'instant',
+    sessionId: 'child-oopif-session',
+  });
+  await hoverAtPoint(base.transport, 1, { x: 45, y: 25 }, { x: 0, y: 0 }, {
+    motionProfile: 'instant',
+    sessionId: 'child-oopif-session',
+  });
+  assert.equal(base.hostCalls.filter((c) => c.method === 'overlay.pointer').length, 0);
+
+  await clickAtPoint(base.transport, 1, { x: 40, y: 20 }, { x: 0, y: 0 }, {
+    motionProfile: 'instant',
+  });
+  await hoverAtPoint(base.transport, 1, { x: 45, y: 25 }, { x: 0, y: 0 }, {
+    motionProfile: 'instant',
+  });
+  assert.equal(base.hostCalls.filter((c) => c.method === 'overlay.pointer').length, 2);
+});
+
+test('fill uses getComposedRanges for Shadow DOM contenteditable focus and falls back to execCommand selectAll', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let probeFnDecl = '';
+  let clearFnDecl = '';
+  let domFocusCalled = false;
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('RESOLVE_FIELD_BODY') === false && fn.includes('getComposedRanges') && fn.includes('resolvedViaWrapper')) {
+      probeFnDecl = fn;
+      return {
+        result: {
+          value: {
+            valid: true,
+            editable: true,
+            value: 'old',
+            contentEditable: true,
+            resolvedViaWrapper: false,
+            focused: true,
+          },
+        },
+      } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && fn.includes('execCommand')) {
+      clearFnDecl = fn;
+      return { result: { value: undefined } } as never;
+    }
+    if (method === 'DOM.focus') {
+      domFocusCalled = true;
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.fill(1, { ref: 'e1', value: 'new', clear: true });
+  assert.equal(res.kind, 'finished');
+  assert.equal(domFocusCalled, false);
+  assert.ok(probeFnDecl.includes('getComposedRanges'));
+  assert.ok(clearFnDecl.includes('execCommand'));
+
+  // Execute probeFnDecl against a fake Shadow DOM contenteditable node
+  const shadowRoot: Record<string, unknown> = {};
+  const editableNode: Record<string, unknown> = {
+    nodeType: 1,
+    tagName: 'DIV',
+    isContentEditable: true,
+    parentElement: null,
+    textContent: 'old',
+    contains: (n: unknown) => n === editableNode,
+    getRootNode: () => shadowRoot,
+  };
+  shadowRoot.host = {
+    getRootNode: () => doc,
+  };
+  let passedRoots: unknown[] | undefined;
+  const doc = {
+    activeElement: shadowRoot.host,
+    getSelection: () => ({
+      anchorNode: null,
+      getComposedRanges: (opts: { shadowRoots: unknown[] }) => {
+        passedRoots = opts.shadowRoots;
+        return [{ startContainer: editableNode }];
+      },
+    }),
+  };
+  editableNode.ownerDocument = doc;
+  const probeFn = new Function(`return (${probeFnDecl})`)();
+  const probeOut = probeFn.call(editableNode) as { focused: boolean; contentEditable: boolean };
+  assert.equal(probeOut.contentEditable, true);
+  assert.equal(probeOut.focused, true);
+  assert.equal(passedRoots?.length, 1);
+  assert.equal(passedRoots?.[0], shadowRoot);
+
+  // Execute clearFnDecl and verify execCommand('selectAll') fallback runs when composed range stays outside
+  let execCmd: string | undefined;
+  let focusedEl = false;
+  editableNode.focus = () => {
+    focusedEl = true;
+  };
+  const clearDoc = {
+    createRange: () => ({ selectNodeContents: () => {} }),
+    getSelection: () => ({
+      anchorNode: null,
+      removeAllRanges: () => {},
+      addRange: () => {},
+      getComposedRanges: () => [],
+    }),
+    execCommand: (cmd: string) => {
+      execCmd = cmd;
+    },
+  };
+  editableNode.ownerDocument = clearDoc;
+  const clearFn = new Function(`return (${clearFnDecl})`)();
+  clearFn.call(editableNode);
+  assert.equal(focusedEl, true);
+  assert.equal(execCmd, 'selectAll');
 });

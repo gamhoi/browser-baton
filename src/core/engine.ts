@@ -61,6 +61,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseContentDispositionFilename(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const extMatch = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/i.exec(header);
+  if (extMatch?.[1]) {
+    try {
+      const decoded = decodeURIComponent(extMatch[1].trim().replace(/^"(.*)"$/, '$1'));
+      if (decoded) return path.basename(decoded);
+    } catch {
+      // fall through
+    }
+  }
+  const basicMatch = /filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\r\n]+))/i.exec(header);
+  const raw = basicMatch?.[1]?.replace(/\\(.)/g, '$1') ?? basicMatch?.[2];
+  const cleaned = raw?.trim();
+  return cleaned ? path.basename(cleaned) : undefined;
+}
+
 export class BrowserCoreEngine {
   readonly refs = new RefRegistry();
   readonly lifecycle: TabLifecycleTracker;
@@ -1797,11 +1814,25 @@ export class BrowserCoreEngine {
         };
       }
 
-      let dlEvent: { url?: string; suggestedFilename?: string } | null = null;
+      const initialTabs = await this.listTabs().catch(() => [] as TabInfo[]);
+      const existingTabIds = new Set(initialTabs.map((t) => t.tabId));
+      const followedTabIds = new Set<number>([tabId]);
+      const openedPopupTabIds = new Set<number>();
+
+      let dlEvent: { tabId: number; url?: string; suggestedFilename?: string } | null = null;
+      let windowOpenUrl: string | undefined;
+      let windowOpenAt: number | undefined;
+      let formSubmitted = false;
       const unsubscribe = this.transport.onEvent((ev) => {
-        if (ev.tabId === tabId && ev.method === 'Page.downloadWillBegin') {
+        if (followedTabIds.has(ev.tabId) && ev.method === 'Page.downloadWillBegin') {
           const p = ev.params as { url?: string; suggestedFilename?: string } | undefined;
-          dlEvent = { url: p?.url, suggestedFilename: p?.suggestedFilename };
+          dlEvent = { tabId: ev.tabId, url: p?.url, suggestedFilename: p?.suggestedFilename };
+        } else if (ev.tabId === tabId && ev.method === 'Page.windowOpen') {
+          const p = ev.params as { url?: string } | undefined;
+          if (typeof p?.url === 'string' && p.url) {
+            windowOpenUrl = p.url;
+            windowOpenAt = Date.now();
+          }
         }
       });
 
@@ -1813,6 +1844,7 @@ export class BrowserCoreEngine {
           {
             expression: `(() => {
               delete window.__batonDlResult;
+              delete window.__batonDlFormSubmitted;
               if (window.__batonDlCapture && typeof window.__batonDlCapture.cleanup === 'function') {
                 window.__batonDlCapture.cleanup();
               }
@@ -1896,9 +1928,42 @@ export class BrowserCoreEngine {
                   origRevokeObjectURL(u);
                 };
               }
+              const formRoots = [];
+              const onFormData = () => {
+                window.__batonDlFormSubmitted = true;
+              };
+              const attachFormListener = (root) => {
+                if (!root || typeof root.addEventListener !== 'function') return;
+                root.addEventListener('formdata', onFormData, true);
+                formRoots.push(root);
+              };
+              attachFormListener(document);
+              try {
+                const queue = [document.documentElement || document];
+                let seen = 0;
+                while (queue.length > 0 && seen < 20000) {
+                  const start = queue.shift();
+                  if (!start) continue;
+                  const walker = document.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+                  let node = start.nodeType === 1 ? start : walker.nextNode();
+                  while (node && seen < 20000) {
+                    seen += 1;
+                    if (node.shadowRoot) {
+                      attachFormListener(node.shadowRoot);
+                      queue.push(node.shadowRoot);
+                    }
+                    node = walker.nextNode();
+                  }
+                }
+              } catch {}
               const cleanup = () => {
                 document.removeEventListener('click', onClick, true);
                 globalThis.navigation?.removeEventListener('navigate', onNavigate);
+                for (const root of formRoots.splice(0)) {
+                  try {
+                    root.removeEventListener('formdata', onFormData, true);
+                  } catch {}
+                }
                 clearTimeout(timer);
                 if (origRevokeObjectURL) {
                   URL.revokeObjectURL = origRevokeObjectURL;
@@ -1908,6 +1973,7 @@ export class BrowserCoreEngine {
                     } catch {}
                   }
                 }
+                delete window.__batonDlFormSubmitted;
                 delete window.__batonDlCapture;
               };
               const timer = setTimeout(cleanup, ${installTtlMs});
@@ -1938,8 +2004,10 @@ export class BrowserCoreEngine {
           suggestedFilename?: string;
           base64?: string;
         } | null = null;
+        let dlSourceTabId = tabId;
+        let dlSourceSessionId = targetSessionId;
 
-        const readDlResult = async () => {
+        const readDlResult = async (sourceTabId = tabId, sourceSessionId = targetSessionId) => {
           const poll = await this.transport
             .send<{
               result?: {
@@ -1951,21 +2019,46 @@ export class BrowserCoreEngine {
                 };
               };
             }>(
-              tabId,
+              sourceTabId,
               'Runtime.evaluate',
               {
                 expression: 'window.__batonDlResult || null',
                 returnByValue: true,
               },
-              targetSessionId,
+              sourceSessionId,
             )
             .catch(() => undefined);
           return poll?.result?.value ?? null;
         };
 
+        const readFormSubmitted = async () => {
+          if (formSubmitted) return true;
+          const poll = await this.transport
+            .send<{ result?: { value?: boolean } }>(
+              tabId,
+              'Runtime.evaluate',
+              {
+                expression: 'Boolean(window.__batonDlFormSubmitted)',
+                returnByValue: true,
+              },
+              targetSessionId,
+            )
+            .catch(() => undefined);
+          if (poll?.result?.value) {
+            formSubmitted = true;
+          }
+          return formSubmitted;
+        };
+
         while (Date.now() < deadline) {
           if (dlEvent) {
-            const evSnapshot = dlEvent as { url?: string; suggestedFilename?: string };
+            const evSnapshot = dlEvent as {
+              tabId: number;
+              url?: string;
+              suggestedFilename?: string;
+            };
+            dlSourceTabId = evSnapshot.tabId;
+            dlSourceSessionId = evSnapshot.tabId === tabId ? targetSessionId : undefined;
             let inlineResult: {
               url?: string;
               suggestedFilename?: string;
@@ -1975,7 +2068,7 @@ export class BrowserCoreEngine {
             if (/^blob:/i.test(evSnapshot.url ?? '')) {
               const waitUntil = Date.now() + Math.min(1500, Math.max(0, deadline - Date.now()));
               do {
-                const candidate = await readDlResult();
+                const candidate = await readDlResult(dlSourceTabId, dlSourceSessionId);
                 if (candidate) {
                   inlineResult = candidate;
                   break;
@@ -2001,6 +2094,28 @@ export class BrowserCoreEngine {
             };
             break;
           }
+          const shouldFollowNewTabs = windowOpenUrl !== undefined || (await readFormSubmitted());
+          if (shouldFollowNewTabs) {
+            const currentTabs = await this.listTabs().catch(() => [] as TabInfo[]);
+            for (const t of currentTabs) {
+              if (!existingTabIds.has(t.tabId)) {
+                openedPopupTabIds.add(t.tabId);
+                if (!followedTabIds.has(t.tabId)) {
+                  followedTabIds.add(t.tabId);
+                  await this.ensureAttached(t.tabId).catch(() => {});
+                }
+              }
+            }
+            if (
+              windowOpenUrl &&
+              windowOpenAt !== undefined &&
+              Date.now() - windowOpenAt >= 800 &&
+              /^(https?:|data:|blob:)/i.test(windowOpenUrl)
+            ) {
+              capturedResult = { url: windowOpenUrl };
+              break;
+            }
+          }
           await sleep(100);
         }
 
@@ -2018,7 +2133,7 @@ export class BrowserCoreEngine {
 
         let base64 = capturedResult.base64;
         const url = capturedResult.url;
-        const suggestedFilename = capturedResult.suggestedFilename;
+        let suggestedFilename = capturedResult.suggestedFilename;
 
         if (base64 === undefined && url) {
           if (url.startsWith('data:')) {
@@ -2033,7 +2148,7 @@ export class BrowserCoreEngine {
           } else if (/^https?:\/\//i.test(url) || /^blob:/i.test(url)) {
             const fetchRes = await this.transport
               .send<{ result?: { value?: string | null } }>(
-                tabId,
+                dlSourceTabId,
                 'Runtime.evaluate',
                 {
                   expression: `(async (u) => {
@@ -2051,11 +2166,66 @@ export class BrowserCoreEngine {
                   awaitPromise: true,
                   returnByValue: true,
                 },
-                targetSessionId,
+                dlSourceSessionId,
               )
               .catch(() => undefined);
             if (typeof fetchRes?.result?.value === 'string') {
               base64 = fetchRes.result.value;
+            }
+          }
+
+          if (base64 === undefined && /^https?:\/\//i.test(url)) {
+            const cookieRes = await this.transport
+              .send<{ cookies?: Array<{ name: string; value: string }> }>(
+                tabId,
+                'Network.getCookies',
+                { urls: [url] },
+              )
+              .catch(() => undefined);
+            const cookieHeader = (cookieRes?.cookies ?? [])
+              .filter((c) => c.name && c.value !== undefined)
+              .map((c) => `${c.name}=${c.value}`)
+              .join('; ');
+            const headers: Record<string, string> = {};
+            if (cookieHeader) headers.cookie = cookieHeader;
+            const refererRes = await this.transport
+              .send<{ result?: { value?: string } }>(
+                tabId,
+                'Runtime.evaluate',
+                { expression: 'location.href', returnByValue: true },
+                targetSessionId,
+              )
+              .catch(() => undefined);
+            if (
+              typeof refererRes?.result?.value === 'string' &&
+              /^https?:\/\//i.test(refererRes.result.value)
+            ) {
+              headers.referer = refererRes.result.value;
+            }
+
+            const res = await fetch(url, {
+              headers,
+              redirect: 'follow',
+              signal: AbortSignal.timeout(Math.min(timeoutMs, 15_000)),
+            }).catch(() => undefined);
+            if (res?.ok) {
+              const buf = Buffer.from(await res.arrayBuffer());
+              base64 = buf.toString('base64');
+              if (!suggestedFilename) {
+                const cdName = parseContentDispositionFilename(
+                  res.headers.get('content-disposition'),
+                );
+                if (cdName) {
+                  suggestedFilename = cdName;
+                } else {
+                  try {
+                    const base = path.basename(new URL(res.url || url).pathname);
+                    if (base && base !== '/') suggestedFilename = base;
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
             }
           }
         }
@@ -2096,6 +2266,14 @@ export class BrowserCoreEngine {
         };
       } finally {
         unsubscribe();
+        if (windowOpenUrl !== undefined || formSubmitted) {
+          const finalTabs = await this.listTabs().catch(() => [] as TabInfo[]);
+          for (const t of finalTabs) {
+            if (!existingTabIds.has(t.tabId)) {
+              openedPopupTabIds.add(t.tabId);
+            }
+          }
+        }
         await this.transport
           .send(
             tabId,
@@ -2105,6 +2283,7 @@ export class BrowserCoreEngine {
                 if (window.__batonDlCapture && typeof window.__batonDlCapture.cleanup === 'function') {
                   window.__batonDlCapture.cleanup();
                 }
+                delete window.__batonDlFormSubmitted;
                 delete window.__batonDlResult;
               })()`,
               returnByValue: true,
@@ -2112,6 +2291,18 @@ export class BrowserCoreEngine {
             targetSessionId,
           )
           .catch(() => {});
+        let closedAnyPopup = false;
+        for (const popupTabId of openedPopupTabIds) {
+          if (popupTabId !== tabId) {
+            closedAnyPopup = true;
+            await this.closeTab(popupTabId).catch(() =>
+              this.detachTab(popupTabId).catch(() => {}),
+            );
+          }
+        }
+        if (closedAnyPopup) {
+          await this.activateTab(tabId).catch(() => {});
+        }
       }
     });
   }

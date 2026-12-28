@@ -200,29 +200,113 @@ const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
     }
   }
 
+  function isInteractiveControl(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = (node.tagName || '').toUpperCase();
+    return (
+      tag === 'A' ||
+      tag === 'BUTTON' ||
+      tag === 'DETAILS' ||
+      tag === 'EMBED' ||
+      tag === 'IFRAME' ||
+      tag === 'INPUT' ||
+      tag === 'OBJECT' ||
+      tag === 'SELECT' ||
+      tag === 'SUMMARY' ||
+      tag === 'TEXTAREA' ||
+      ((tag === 'AUDIO' || tag === 'VIDEO') && node.controls) ||
+      (tag === 'IMG' && Boolean(node.useMap)) ||
+      Boolean(node.isContentEditable)
+    );
+  }
+
+  function inComposedSubtree(node, ancestor) {
+    for (let cur = node, i = 0; cur && i < 1024; i++) {
+      if (cur === ancestor) return true;
+      cur = composedParent(cur);
+    }
+    return false;
+  }
+
   function isExactTargetLabel(hit) {
     const label = closestComposedLabel(hit);
     if (!label) return false;
     try {
       if (label.control !== target || targetIsDisabled()) return false;
       for (let node = hit, i = 0; node && node !== label && i < 1024; i++) {
-        const tag = (node.tagName || '').toUpperCase();
-        const interactive =
-          tag === 'A' ||
-          tag === 'BUTTON' ||
-          tag === 'DETAILS' ||
-          tag === 'EMBED' ||
-          tag === 'IFRAME' ||
-          tag === 'INPUT' ||
-          tag === 'OBJECT' ||
-          tag === 'SELECT' ||
-          tag === 'SUMMARY' ||
-          tag === 'TEXTAREA' ||
-          ((tag === 'AUDIO' || tag === 'VIDEO') && node.controls) ||
-          (tag === 'IMG' && Boolean(node.useMap)) ||
-          node.isContentEditable;
-        if (interactive) return false;
+        if (isInteractiveControl(node)) return false;
         node = composedParent(node);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isSameDestinationLinkOverlay(hit) {
+    if (!hit || hit === target) return false;
+    try {
+      if ((target.tagName || '').toUpperCase() !== 'A') return false;
+      if (target.getAttribute('aria-disabled') === 'true') return false;
+      const targetRawHref = target.getAttribute('href');
+      if (!targetRawHref) return false;
+      let hitAnchor = null;
+      for (let node = hit, i = 0; node && i < 64; i++) {
+        const tag = (node.tagName || '').toUpperCase();
+        if (tag === 'A') {
+          hitAnchor = node;
+          break;
+        }
+        if (isInteractiveControl(node)) return false;
+        node = composedParent(node);
+      }
+      if (!hitAnchor || hitAnchor === target) return false;
+      if (hitAnchor.getAttribute('aria-disabled') === 'true') return false;
+      const hitRawHref = hitAnchor.getAttribute('href');
+      if (!hitRawHref) return false;
+      const base = ownerDoc.baseURI || window.location.href;
+      const targetUrl = new URL(target.href || targetRawHref, base);
+      const hitUrl = new URL(hitAnchor.href || hitRawHref, base);
+      if (
+        (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') ||
+        (hitUrl.protocol !== 'http:' && hitUrl.protocol !== 'https:')
+      ) {
+        return false;
+      }
+      if (targetUrl.href !== hitUrl.href) return false;
+      const targetDest = String(target.getAttribute('target') || '').trim().toLowerCase();
+      const hitDest = String(hitAnchor.getAttribute('target') || '').trim().toLowerCase();
+      if (targetDest !== hitDest) return false;
+      if (target.hasAttribute('download') !== hitAnchor.hasAttribute('download')) return false;
+      if (target.getAttribute('download') !== hitAnchor.getAttribute('download')) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isCompositeRangeOverlay(hit, px, py) {
+    if (!hit || hit === target) return false;
+    try {
+      if ((target.tagName || '').toUpperCase() !== 'INPUT') return false;
+      if (String(target.type || '').toLowerCase() !== 'range') return false;
+      if (targetIsDisabled()) return false;
+      const parent = composedParent(target);
+      if (!parent || parent === ownerDoc.body || parent === ownerDoc.documentElement) return false;
+      if (!inComposedSubtree(hit, parent)) return false;
+      const root = typeof target.getRootNode === 'function' ? target.getRootNode() : ownerDoc;
+      if (!root || typeof root.elementsFromPoint !== 'function') return false;
+      const stack = Array.from(root.elementsFromPoint(px, py)).filter(
+        (el) => el && el.id !== '__baton_takeover_host__',
+      );
+      const targetIdx = stack.indexOf(target);
+      const hitIdx = stack.indexOf(hit);
+      if (targetIdx <= 0 || hitIdx < 0 || hitIdx >= targetIdx) return false;
+      for (let i = hitIdx; i < targetIdx; i++) {
+        const el = stack[i];
+        if (!inComposedSubtree(hit, el) || !inComposedSubtree(el, parent)) {
+          return false;
+        }
       }
       return true;
     } catch {
@@ -237,7 +321,13 @@ const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
         continue;
       }
       const top = deepestHitAt(ownerDoc, pt.x, pt.y);
-      if (top && (reachesTarget(top) || isExactTargetLabel(top))) {
+      if (
+        top &&
+        (reachesTarget(top) ||
+          isExactTargetLabel(top) ||
+          isSameDestinationLinkOverlay(top) ||
+          isCompositeRangeOverlay(top, pt.x, pt.y))
+      ) {
         return { hit: true, x: Math.round(pt.x), y: Math.round(pt.y) };
       }
       if (top) lastTop = top;
@@ -248,7 +338,10 @@ const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
     (target.tagName || '').toUpperCase() === 'INPUT'
       ? String(target.type || '').toLowerCase()
       : '';
-  if ((inputType === 'checkbox' || inputType === 'radio') && !targetIsDisabled()) {
+  if (
+    (inputType === 'checkbox' || inputType === 'radio' || inputType === 'file') &&
+    !targetIsDisabled()
+  ) {
     let labels = [];
     try {
       labels = target.labels ? Array.from(target.labels) : [];

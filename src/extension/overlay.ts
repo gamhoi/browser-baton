@@ -103,8 +103,15 @@ declare global {
     const host = document.createElement('div');
     host.id = HOST_ID;
     host.setAttribute('aria-hidden', 'true');
+    const popHost = host as HTMLElement & {
+      showPopover?: () => void;
+      hidePopover?: () => void;
+    };
+    if (typeof popHost.showPopover === 'function') {
+      host.setAttribute('popover', 'manual');
+    }
     host.style.cssText =
-      'position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:none;';
+      'position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:none;margin:0;padding:0;border:0;background:transparent;width:100vw;height:100vh;overflow:visible;';
     const shadow = host.attachShadow({ mode: 'closed' });
 
     const style = document.createElement('style');
@@ -572,6 +579,32 @@ declare global {
     return mounted;
   }
 
+  function setHostVisibility(ui: MountedUi, shown: boolean, repromote = false): void {
+    const wasShown = ui.host.style.display === 'block';
+    const popHost = ui.host as HTMLElement & {
+      showPopover?: () => void;
+      hidePopover?: () => void;
+    };
+    if (!shown) {
+      if (typeof popHost.hidePopover === 'function') {
+        try {
+          popHost.hidePopover();
+        } catch {}
+      }
+      ui.host.style.display = 'none';
+      return;
+    }
+    ui.host.style.display = 'block';
+    if (typeof popHost.showPopover === 'function') {
+      try {
+        if (wasShown && repromote && typeof popHost.hidePopover === 'function') {
+          popHost.hidePopover();
+        }
+        popHost.showPopover();
+      } catch {}
+    }
+  }
+
   let pointerQueue: Promise<void> = Promise.resolve();
 
   window.__batonOverlay = {
@@ -579,7 +612,7 @@ declare global {
       const ui = ensureMounted();
       if (!ui) return;
       if (state.shown !== undefined) {
-        ui.host.style.display = state.shown ? 'block' : 'none';
+        setHostVisibility(ui, state.shown, Boolean(state.active));
       }
       if (state.active !== undefined) {
         ui.border.dataset.active = String(state.active);
@@ -594,7 +627,7 @@ declare global {
     pointer(steps) {
       const ui = ensureMounted();
       if (!ui) return;
-      ui.host.style.display = 'block';
+      setHostVisibility(ui, true);
       ui.cursor.dataset.shown = 'true';
 
       pointerQueue = pointerQueue.then(async () => {
@@ -612,7 +645,7 @@ declare global {
     requestApproval(req) {
       const ui = ensureMounted();
       if (!ui) return;
-      ui.host.style.display = 'block';
+      setHostVisibility(ui, true, true);
       ui.activeApprovalId = req.approvalId;
       ui.approvalTitle.textContent = req.title || 'Approve agent action?';
       ui.approvalDetail.textContent = req.detail || '';

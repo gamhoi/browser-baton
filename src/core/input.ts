@@ -93,10 +93,12 @@ export async function clickAtPoint(
   overlaySteps.push({ kind: 'down', x: target.x, y: target.y });
   overlaySteps.push({ kind: 'up', x: target.x, y: target.y });
 
-  // Notify overlay cursor best-effort
-  void transport
-    .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
-    .catch(() => {});
+  // Notify overlay cursor best-effort (skip for OOPIF child coordinates)
+  if (!options.sessionId) {
+    void transport
+      .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
+      .catch(() => {});
+  }
 
   for (const pt of path) {
     await transport.send(
@@ -171,9 +173,11 @@ export async function hoverAtPoint(
     x: pt.x,
     y: pt.y,
   }));
-  void transport
-    .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
-    .catch(() => {});
+  if (!options.sessionId) {
+    void transport
+      .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
+      .catch(() => {});
+  }
 
   for (const pt of path) {
     await transport.send(
@@ -470,6 +474,7 @@ export async function fillElement(
   let beforeValue: string | undefined;
   let isContentEditable = false;
   let resolvedViaWrapper = false;
+  let alreadyFocused = false;
   let effectiveObjectId: string | null = objectId;
 
   const RESOLVE_FIELD_BODY = `
@@ -528,8 +533,32 @@ export async function fillElement(
       resolved.focus({ preventScroll: true });
     }
     const contentEditable = Boolean(resolved.isContentEditable);
+    const doc = resolved.ownerDocument || document;
+    let focused = doc.activeElement === resolved;
+    if (!focused && contentEditable) {
+      const roots = [];
+      let cur = resolved;
+      for (let i = 0; i < 16 && cur; i++) {
+        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+        if (!root || !root.host) break;
+        roots.push(root);
+        cur = root.host;
+      }
+      const sel = typeof doc.getSelection === 'function' ? doc.getSelection() : null;
+      if (sel && typeof sel.getComposedRanges === 'function' && roots.length > 0) {
+        try {
+          const ranges = sel.getComposedRanges({ shadowRoots: roots });
+          focused = ranges.some((r) => {
+            const sc = r && r.startContainer;
+            return Boolean(sc && (sc === resolved || resolved.contains(sc)));
+          });
+        } catch {}
+      } else if (sel && sel.anchorNode) {
+        focused = sel.anchorNode === resolved || resolved.contains(sel.anchorNode);
+      }
+    }
     const val = typeof resolved.value === 'string' ? resolved.value : (resolved.textContent || '');
-    return { valid: true, editable: true, value: val, contentEditable, resolvedViaWrapper };
+    return { valid: true, editable: true, value: val, contentEditable, resolvedViaWrapper, focused };
   }`;
 
   try {
@@ -544,6 +573,7 @@ export async function fillElement(
               value?: string;
               contentEditable: boolean;
               resolvedViaWrapper?: boolean;
+              focused?: boolean;
             };
           };
         }>(
@@ -567,6 +597,7 @@ export async function fillElement(
       beforeValue = val?.value;
       isContentEditable = val?.contentEditable ?? false;
       resolvedViaWrapper = val?.resolvedViaWrapper ?? false;
+      alreadyFocused = val?.focused ?? false;
 
       if (resolvedViaWrapper) {
         const innerRes = await transport
@@ -590,7 +621,7 @@ export async function fillElement(
       }
     }
 
-    if (!resolvedViaWrapper) {
+    if (!resolvedViaWrapper && !alreadyFocused) {
       await transport.send(
         tabId,
         'DOM.focus',
@@ -628,13 +659,43 @@ export async function fillElement(
               functionDeclaration: `function() {
                 let el = this;
                 while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+                if (typeof el.focus === 'function') {
+                  el.focus({ preventScroll: true });
+                }
                 const doc = el.ownerDocument;
                 const sel = doc && doc.getSelection ? doc.getSelection() : null;
                 if (doc && sel) {
-                  const range = doc.createRange();
-                  range.selectNodeContents(el);
-                  sel.removeAllRanges();
-                  sel.addRange(range);
+                  const roots = [];
+                  let cur = el;
+                  for (let i = 0; i < 16 && cur; i++) {
+                    const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+                    if (!root || !root.host) break;
+                    roots.push(root);
+                    cur = root.host;
+                  }
+                  try {
+                    const range = doc.createRange();
+                    range.selectNodeContents(el);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                  } catch {}
+                  let inside = false;
+                  if (typeof sel.getComposedRanges === 'function' && roots.length > 0) {
+                    try {
+                      const composed = sel.getComposedRanges({ shadowRoots: roots });
+                      inside = composed.some((r) => {
+                        const sc = r && r.startContainer;
+                        return Boolean(sc && (sc === el || el.contains(sc)));
+                      });
+                    } catch {}
+                  } else if (sel.anchorNode) {
+                    inside = sel.anchorNode === el || el.contains(sel.anchorNode);
+                  }
+                  if (!inside && typeof doc.execCommand === 'function') {
+                    try {
+                      doc.execCommand('selectAll', false);
+                    } catch {}
+                  }
                 }
               }`,
               returnByValue: true,
