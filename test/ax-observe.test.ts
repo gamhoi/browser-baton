@@ -563,3 +563,105 @@ test('observePage enforces maxChars line-boundary truncation and reports urlChan
   });
   assert.equal(urlMoved.deltaSummary?.urlChanged, true);
 });
+
+test('observePage detects cursor:pointer clickable nodes, marks unavailable frames, and isolates refs by loaderId', async () => {
+  const base = createMockTransport();
+  let capturedComputedStyles: unknown;
+  const cursorTransport: CdpTransport = {
+    ...base,
+    async send(tabId, method, params, sessionId) {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'main', loaderId: 'L1', url: 'https://shop.example.com/' },
+            childFrames: [{ frame: { id: 'child-1', loaderId: 'C1', url: 'https://shop.example.com/f' } }],
+          },
+        } as never;
+      }
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        capturedComputedStyles = params?.computedStyles;
+        return {
+          strings: ['DIV', 'pointer'],
+          documents: [
+            {
+              nodes: { backendNodeId: [50], nodeName: [0] },
+              layout: { nodeIndex: [0], bounds: [[10, 10, 80, 30]], styles: [[1]] },
+            },
+          ],
+        } as never;
+      }
+      if (method === 'DOM.getFrameOwner') {
+        return { backendNodeId: 50 } as never;
+      }
+      if (method === 'Accessibility.getFullAXTree') {
+        if (params?.frameId === 'child-1') {
+          throw new Error('Frame unavailable');
+        }
+        return {
+          nodes: [
+            { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['d1'] },
+            { nodeId: 'd1', parentId: 'root', role: { value: 'group' }, name: { value: 'Custom Tile' }, backendDOMNodeId: 50, childIds: [] },
+          ],
+        } as never;
+      }
+      return base.send(tabId, method, params, sessionId);
+    },
+  };
+
+  const refs = new RefRegistry();
+  const obs = await observePage(cursorTransport, refs, 10, { navSeq: 0, mode: 'interactive' });
+  assert.deepEqual(capturedComputedStyles, ['cursor']);
+  assert.ok(obs.treeText.includes('group "Custom Tile" [ref=e1] (clickable)'));
+  assert.ok(obs.treeText.includes('[iframe frameId=child-1 unavailable]'));
+
+  // loaderId isolation prevents ref reuse across child frame reload
+  refs.beginSnapshot(20, 0);
+  const beforeReload = refs.register(20, { frameId: 'child-1', loaderId: 'C1', backendNodeId: 7, role: 'button', name: 'Go' });
+  refs.beginSnapshot(20, 0);
+  const afterReload = refs.register(20, { frameId: 'child-1', loaderId: 'C2', backendNodeId: 7, role: 'button', name: 'Go' });
+  assert.notEqual(beforeReload, afterReload);
+});
+
+test('observePage does not leak main-frame labelHint onto OOPIF elements with colliding backendNodeId', async () => {
+  const base = createMockTransport();
+  const collisionTransport: CdpTransport = {
+    ...base,
+    async hostCall(method) {
+      if (method === 'tabs.sessions') {
+        return [{ sessionId: 'oopif-1', targetId: 't-1', url: 'https://embed.example.org/' }];
+      }
+      return [];
+    },
+    async send(tabId, method, params, sessionId) {
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        return {
+          strings: ['BUTTON', 'aria-label', 'Main Frame Secret'],
+          documents: [
+            {
+              nodes: {
+                backendNodeId: [42],
+                nodeName: [0],
+                attributes: [[1, 2]],
+              },
+              layout: { nodeIndex: [0], bounds: [[0, 0, 100, 40]] },
+            },
+          ],
+        } as never;
+      }
+      if (method === 'Accessibility.getFullAXTree' && sessionId === 'oopif-1') {
+        return {
+          nodes: [
+            { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['b'] },
+            { nodeId: 'b', parentId: 'r', role: { value: 'button' }, name: { value: '' }, backendDOMNodeId: 42, childIds: [] },
+          ],
+        } as never;
+      }
+      return base.send(tabId, method, params, sessionId);
+    },
+  };
+
+  const refs = new RefRegistry();
+  const obs = await observePage(collisionTransport, refs, 11, { navSeq: 0, mode: 'interactive' });
+  assert.ok(obs.treeText.includes('[oopif sessionId=oopif-1'));
+  assert.ok(!obs.treeText.includes('Main Frame Secret'));
+});

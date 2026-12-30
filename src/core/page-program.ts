@@ -204,6 +204,12 @@ export async function runPageProgram(
               { kind: step.history ?? 'reload' },
               { observe: 'none' },
             );
+        if (step.url && receipt.kind === 'finished') {
+          const nextOrigin = getOrigin(receipt.observedValue || step.url);
+          if (nextOrigin) {
+            initialOrigin = nextOrigin;
+          }
+        }
         break;
       }
       case 'wait': {
@@ -261,6 +267,8 @@ export async function runPageProgram(
         .some(
           (s) =>
             ('ref' in s && Boolean(s.ref)) ||
+            ('fromRef' in s && Boolean(s.fromRef)) ||
+            ('toRef' in s && Boolean(s.toRef)) ||
             (s.kind === 'wait' && s.condition.kind === 'elementState'),
         );
       if (remainingNeedsRef) {
@@ -271,14 +279,15 @@ export async function runPageProgram(
       }
     }
 
-    // Fast signal-only tripwire check on mutating actions (avoids redundant AXTree/DOMSnapshot)
-    if (
-      step.kind === 'click' ||
-      step.kind === 'fill' ||
-      step.kind === 'press' ||
-      step.kind === 'check'
-    ) {
+    // Fast signal-only tripwire check after actions (avoids redundant AXTree/DOMSnapshot)
+    if (step.kind !== 'observe' && step.kind !== 'read') {
       const probe = await engine.probeSignals(tabId);
+      if (probe.signals.some((s) => s.kind === 'nativeDialog')) {
+        endedBy = 'nativeDialog';
+        lastObs = await engine.observe(tabId, { mode: 'interactive', includeScreenshot: false });
+        obsDirty = false;
+        break;
+      }
       const newOrigin = getOrigin(probe.url);
       if (initialOrigin && newOrigin && newOrigin !== initialOrigin) {
         endedBy = 'siteChanged';

@@ -262,9 +262,11 @@ export async function dragPointerPath(
     ...dragPoints.map((pt) => ({ kind: 'move' as const, x: pt.x, y: pt.y })),
     { kind: 'up', x: endPt.x, y: endPt.y },
   ];
-  void transport
-    .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
-    .catch(() => {});
+  if (!options.sessionId) {
+    void transport
+      .hostCall('overlay.pointer', { tabId, steps: overlaySteps })
+      .catch(() => {});
+  }
 
   // 1. Move to start point without pressing
   for (const pt of approachPath) {
@@ -534,28 +536,51 @@ export async function fillElement(
     }
     const contentEditable = Boolean(resolved.isContentEditable);
     const doc = resolved.ownerDocument || document;
-    let focused = doc.activeElement === resolved;
+    const root = typeof resolved.getRootNode === 'function' ? resolved.getRootNode() : null;
+    const active = root && 'activeElement' in root ? root.activeElement : doc.activeElement;
+    let focused = active === resolved || (Boolean(active) && resolved.contains(active));
     if (!focused && contentEditable) {
-      const roots = [];
-      let cur = resolved;
-      for (let i = 0; i < 16 && cur; i++) {
-        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
-        if (!root || !root.host) break;
-        roots.push(root);
-        cur = root.host;
+      const shadowRoots = [];
+      for (
+        let node = root;
+        node && node.nodeType === 11 && node.host;
+        node = typeof node.host.getRootNode === 'function' ? node.host.getRootNode() : null
+      ) {
+        shadowRoots.push(node);
       }
       const sel = typeof doc.getSelection === 'function' ? doc.getSelection() : null;
-      if (sel && typeof sel.getComposedRanges === 'function' && roots.length > 0) {
+      let selectionInElement = false;
+      if (
+        sel &&
+        shadowRoots.length > 0 &&
+        sel.rangeCount === 1 &&
+        typeof sel.getComposedRanges === 'function'
+      ) {
         try {
-          const ranges = sel.getComposedRanges({ shadowRoots: roots });
-          focused = ranges.some((r) => {
-            const sc = r && r.startContainer;
-            return Boolean(sc && (sc === resolved || resolved.contains(sc)));
-          });
+          const composed = sel.getComposedRanges({ shadowRoots })[0] || null;
+          selectionInElement = Boolean(
+            composed &&
+              resolved.contains(composed.startContainer) &&
+              resolved.contains(composed.endContainer),
+          );
         } catch {}
-      } else if (sel && sel.anchorNode) {
-        focused = sel.anchorNode === resolved || resolved.contains(sel.anchorNode);
+      } else if (sel && sel.rangeCount > 0 && sel.anchorNode && sel.focusNode) {
+        selectionInElement = Boolean(
+          resolved.contains(sel.anchorNode) && resolved.contains(sel.focusNode),
+        );
       }
+      const editingHost =
+        active && active.isContentEditable
+          ? active
+          : doc.activeElement && doc.activeElement.isContentEditable
+            ? doc.activeElement
+            : null;
+      focused = Boolean(
+        selectionInElement &&
+          ((editingHost && editingHost.contains(resolved)) ||
+            (shadowRoots.length > 0 &&
+              doc.activeElement === shadowRoots[shadowRoots.length - 1].host)),
+      );
     }
     const val = typeof resolved.value === 'string' ? resolved.value : (resolved.textContent || '');
     return { valid: true, editable: true, value: val, contentEditable, resolvedViaWrapper, focused };
@@ -665,33 +690,42 @@ export async function fillElement(
                 const doc = el.ownerDocument;
                 const sel = doc && doc.getSelection ? doc.getSelection() : null;
                 if (doc && sel) {
-                  const roots = [];
-                  let cur = el;
-                  for (let i = 0; i < 16 && cur; i++) {
-                    const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
-                    if (!root || !root.host) break;
-                    roots.push(root);
-                    cur = root.host;
+                  const shadowRoots = [];
+                  const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+                  for (
+                    let node = root;
+                    node && node.nodeType === 11 && node.host;
+                    node = typeof node.host.getRootNode === 'function' ? node.host.getRootNode() : null
+                  ) {
+                    shadowRoots.push(node);
                   }
-                  try {
-                    const range = doc.createRange();
-                    range.selectNodeContents(el);
-                    sel.removeAllRanges();
-                    sel.addRange(range);
-                  } catch {}
-                  let inside = false;
-                  if (typeof sel.getComposedRanges === 'function' && roots.length > 0) {
+                  let selected = false;
+                  if (typeof sel.setBaseAndExtent === 'function') {
                     try {
-                      const composed = sel.getComposedRanges({ shadowRoots: roots });
-                      inside = composed.some((r) => {
-                        const sc = r && r.startContainer;
-                        return Boolean(sc && (sc === el || el.contains(sc)));
-                      });
+                      sel.setBaseAndExtent(el, 0, el, el.childNodes ? el.childNodes.length : 0);
+                      selected = true;
                     } catch {}
-                  } else if (sel.anchorNode) {
-                    inside = sel.anchorNode === el || el.contains(sel.anchorNode);
                   }
-                  if (!inside && typeof doc.execCommand === 'function') {
+                  let inside = false;
+                  if (
+                    shadowRoots.length > 0 &&
+                    sel.rangeCount === 1 &&
+                    typeof sel.getComposedRanges === 'function'
+                  ) {
+                    try {
+                      const composed = sel.getComposedRanges({ shadowRoots })[0] || null;
+                      inside = Boolean(
+                        composed &&
+                          el.contains(composed.startContainer) &&
+                          el.contains(composed.endContainer),
+                      );
+                    } catch {}
+                  } else if (sel.anchorNode && sel.focusNode) {
+                    inside = Boolean(
+                      el.contains(sel.anchorNode) && el.contains(sel.focusNode),
+                    );
+                  }
+                  if ((!selected || !inside) && typeof doc.execCommand === 'function') {
                     try {
                       doc.execCommand('selectAll', false);
                     } catch {}
@@ -802,21 +836,45 @@ export async function scrollView(
     x?: number;
     y?: number;
   },
-): Promise<void> {
+): Promise<{ moved: boolean; left?: number; top?: number }> {
   if (options.edge === 'top' || options.edge === 'bottom') {
     const targetTop =
       options.edge === 'top'
         ? '0'
         : 'Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)';
-    await transport.send(tabId, 'Runtime.evaluate', {
-      expression: `new Promise((resolve) => {
-        window.scrollTo({ top: ${targetTop}, behavior: 'instant' });
-        requestAnimationFrame(() => resolve(window.scrollY));
-      })`,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    return;
+    const res = await transport
+      .send<{ result?: { value?: { moved?: boolean; left?: number; top?: number } } }>(
+        tabId,
+        'Runtime.evaluate',
+        {
+          expression: `new Promise((resolve) => {
+            const beforeTop = window.scrollY;
+            const beforeLeft = window.scrollX;
+            window.scrollTo({ top: ${targetTop}, behavior: 'instant' });
+            const finish = () => {
+              clearTimeout(timer);
+              const afterTop = window.scrollY;
+              const afterLeft = window.scrollX;
+              resolve({ moved: afterTop !== beforeTop || afterLeft !== beforeLeft, left: afterLeft, top: afterTop });
+            };
+            const timer = setTimeout(finish, 300);
+            if (document.visibilityState === 'hidden' || typeof requestAnimationFrame !== 'function') {
+              finish();
+              return;
+            }
+            requestAnimationFrame(finish);
+          })`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+      )
+      .catch(() => undefined);
+    const val = res?.result?.value;
+    return {
+      moved: Boolean(val?.moved ?? true),
+      left: val?.left,
+      top: val?.top,
+    };
   }
 
   const dir = options.direction ?? 'down';
@@ -830,55 +888,158 @@ export async function scrollView(
 
   const ptX = options.x ?? 400;
   const ptY = options.y ?? 300;
-  await transport.send(tabId, 'Input.dispatchMouseEvent', {
-    type: 'mouseWheel',
-    x: ptX,
-    y: ptY,
-    deltaX,
-    deltaY,
-  });
-
-  // Settle inner or document scroll container until unchanged for 250ms (max 1500ms)
-  await transport
-    .send(tabId, 'Runtime.evaluate', {
-      expression: `(async (x, y) => {
-        const root = document.scrollingElement || document.documentElement;
-        const scrolls = (element) => {
-          if (!element || element === root || element.tagName === 'BODY') return false;
-          const style = getComputedStyle(element);
-          const overflows = (v) => /(auto|scroll|overlay)/.test(v);
-          return (overflows(style.overflowY) && element.scrollHeight > element.clientHeight) ||
-            (overflows(style.overflowX) && element.scrollWidth > element.clientWidth);
-        };
-        const composedParent = (node) => {
-          if (!node) return null;
-          if (node.assignedSlot) return node.assignedSlot;
-          if (node.parentElement) return node.parentElement;
-          const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
-          return root && root.host ? root.host : null;
-        };
-        let element = document.elementFromPoint(x, y);
-        while (element && !scrolls(element)) element = composedParent(element);
-        const scroller = element || root;
-        if (!scroller) return null;
-        const read = () => ({ left: scroller.scrollLeft, top: scroller.scrollTop });
-        const until = performance.now() + 2500;
-        let last = read();
-        let still = performance.now();
-        while (performance.now() < until) {
-          await new Promise((r) => setTimeout(r, 50));
-          const next = read();
-          if (next.left !== last.left || next.top !== last.top) {
-            last = next;
-            still = performance.now();
-          } else if (performance.now() - still >= 250) {
-            return next;
-          }
+  const resolveScrollerScript = `(x, y, dx, dy) => {
+    const root = document.scrollingElement || document.documentElement;
+    const htmlStyle = document.documentElement ? getComputedStyle(document.documentElement) : null;
+    const bodyPropagates = Boolean(
+      htmlStyle && htmlStyle.overflowX === 'visible' && htmlStyle.overflowY === 'visible',
+    );
+    const deepestHitAt = (px, py) => {
+      let cur = document.elementFromPoint(px, py);
+      for (let i = 0; i < 32 && cur && cur.shadowRoot; i++) {
+        const inner = cur.shadowRoot.elementFromPoint
+          ? cur.shadowRoot.elementFromPoint(px, py)
+          : null;
+        if (!inner || inner === cur) break;
+        cur = inner;
+      }
+      return cur;
+    };
+    const composedParent = (node) => {
+      if (!node) return null;
+      if (node.assignedSlot) return node.assignedSlot;
+      if (node.parentElement) return node.parentElement;
+      const r = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      return r && r.host ? r.host : null;
+    };
+    const overflows = (v) => /(auto|scroll|overlay)/.test(v);
+    const canScrollDir = (el, style) => {
+      if (!el) return false;
+      if (el.tagName === 'BODY' && bodyPropagates) return false;
+      if (dy !== 0 && (el === root || overflows(style.overflowY))) {
+        const maxTop = el.scrollHeight - el.clientHeight;
+        if (maxTop > 0) {
+          if (dy > 0 && el.scrollTop < maxTop - 1) return true;
+          if (dy < 0 && el.scrollTop > 1) return true;
         }
-        return last;
-      })(${Math.round(ptX)}, ${Math.round(ptY)})`,
-      awaitPromise: true,
-      returnByValue: true,
+      }
+      if (dx !== 0 && (el === root || overflows(style.overflowX))) {
+        const maxLeft = el.scrollWidth - el.clientWidth;
+        if (maxLeft > 0) {
+          if (dx > 0 && el.scrollLeft < maxLeft - 1) return true;
+          if (dx < 0 && el.scrollLeft > 1) return true;
+        }
+      }
+      return false;
+    };
+    const containsWheel = (el, style) => {
+      if (!el || el === root) return false;
+      if (dy !== 0 && (style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none')) {
+        return overflows(style.overflowY) && el.scrollHeight > el.clientHeight;
+      }
+      if (dx !== 0 && (style.overscrollBehaviorX === 'contain' || style.overscrollBehaviorX === 'none')) {
+        return overflows(style.overflowX) && el.scrollWidth > el.clientWidth;
+      }
+      return false;
+    };
+    let element = deepestHitAt(x, y);
+    while (element && element !== root) {
+      const style = getComputedStyle(element);
+      if (canScrollDir(element, style) || containsWheel(element, style)) {
+        return element;
+      }
+      element = composedParent(element);
+    }
+    return root;
+  }`;
+
+  const scrollerObjRes = await transport
+    .send<{ result?: { objectId?: string } }>(tabId, 'Runtime.evaluate', {
+      expression: `(() => {
+        const resolveScroller = ${resolveScrollerScript};
+        return resolveScroller(${Math.round(ptX)}, ${Math.round(ptY)}, ${deltaX}, ${deltaY});
+      })()`,
+      returnByValue: false,
     })
-    .catch(() => {});
+    .catch(() => undefined);
+  const scrollerObjectId = scrollerObjRes?.result?.objectId;
+
+  try {
+    let beforePos: { left: number; top: number } | null = null;
+    if (scrollerObjectId) {
+      const beforeRes = await transport
+        .send<{ result?: { value?: { left: number; top: number } | null } }>(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId: scrollerObjectId,
+            functionDeclaration: `function() {
+              if (!this) return null;
+              return { left: this.scrollLeft, top: this.scrollTop };
+            }`,
+            returnByValue: true,
+          },
+        )
+        .catch(() => undefined);
+      beforePos = beforeRes?.result?.value ?? null;
+    }
+
+    await transport.send(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: ptX,
+      y: ptY,
+      deltaX,
+      deltaY,
+    });
+
+    // Settle the same scroller instance until unchanged for 250ms (max 2500ms)
+    let afterPos: { left: number; top: number } | null = null;
+    if (scrollerObjectId) {
+      const afterRes = await transport
+        .send<{ result?: { value?: { left: number; top: number } | null } }>(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId: scrollerObjectId,
+            functionDeclaration: `async function() {
+              const scroller = this;
+              if (!scroller) return null;
+              const read = () => ({ left: scroller.scrollLeft, top: scroller.scrollTop });
+              const until = performance.now() + 2500;
+              let last = read();
+              let still = performance.now();
+              while (performance.now() < until) {
+                await new Promise((r) => setTimeout(r, 50));
+                const next = read();
+                if (next.left !== last.left || next.top !== last.top) {
+                  last = next;
+                  still = performance.now();
+                } else if (performance.now() - still >= 250) {
+                  return next;
+                }
+              }
+              return last;
+            }`,
+            awaitPromise: true,
+            returnByValue: true,
+          },
+        )
+        .catch(() => undefined);
+      afterPos = afterRes?.result?.value ?? null;
+    }
+    if (beforePos && afterPos) {
+      return {
+        moved: afterPos.left !== beforePos.left || afterPos.top !== beforePos.top,
+        left: afterPos.left,
+        top: afterPos.top,
+      };
+    }
+    return { moved: true, left: afterPos?.left, top: afterPos?.top };
+  } finally {
+    if (scrollerObjectId) {
+      await transport
+        .send(tabId, 'Runtime.releaseObject', { objectId: scrollerObjectId })
+        .catch(() => {});
+    }
+  }
 }

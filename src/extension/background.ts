@@ -16,6 +16,7 @@ const DEFAULT_BRIDGE_PORTS = [9333, 9334, 9335] as const;
 const WS_URL_STORAGE_KEY = 'batonBridgeWsUrl';
 const BLOCKED_DOMAINS_STORAGE_KEY = 'batonBlockedDomains';
 const INSTANCE_ID_STORAGE_KEY = 'batonInstanceId';
+const GROUP_ID_STORAGE_KEY = 'batonAgentGroupId';
 const GROUP_TITLE = 'Browser Baton';
 const OVERLAY_WORLD_NAME = 'baton-overlay';
 
@@ -29,6 +30,8 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
 let reconnectDelayMs = 2000;
 let agentGroupId: number | null = null;
+let tabGroupQueue: Promise<void> = Promise.resolve();
+const attachInFlight = new Map<number, Promise<void>>();
 let focusedWindowId: number = chrome.windows.WINDOW_ID_NONE;
 let focusedWindowSince = 0;
 const WINDOW_FOCUS_GRACE_MS = 350;
@@ -62,6 +65,7 @@ function updateBadge(connected: boolean): void {
 }
 
 const attachedTabs = new Set<number>();
+const agentCreatedTabs = new Set<number>();
 const tabControlMode = new Map<number, 'agent' | 'user'>();
 const overlayScriptIds = new Map<number, string>();
 const overlayContextIds = new Map<number, number>();
@@ -151,33 +155,77 @@ async function listTabsInfo(): Promise<TabInfo[]> {
     }));
 }
 
-async function ensureAgentTabGroup(tabId: number): Promise<void> {
-  try {
-    await chrome.tabs.update(tabId, { autoDiscardable: false });
-  } catch {
-    // ignore
+async function loadPersistedGroupId(): Promise<number | null> {
+  if (agentGroupId !== null) return agentGroupId;
+  const stored = await chrome.storage.local.get(GROUP_ID_STORAGE_KEY).catch(() => ({}));
+  const val = (stored as Record<string, unknown>)[GROUP_ID_STORAGE_KEY];
+  if (typeof val === 'number' && val >= 0) {
+    agentGroupId = val;
+    return val;
   }
+  return null;
+}
 
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (agentGroupId !== null) {
-      try {
-        await chrome.tabGroups.get(agentGroupId);
-        await chrome.tabs.group({ tabIds: [tabId], groupId: agentGroupId });
-        return;
-      } catch {
-        agentGroupId = null;
-      }
-    }
-    const gid = await chrome.tabs.group({
-      tabIds: [tabId],
-      createProperties: { windowId: tab.windowId },
-    });
-    agentGroupId = gid;
-    await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color: 'blue' });
-  } catch {
-    // Tab grouping might not be available in all window types
+async function persistGroupId(gid: number | null): Promise<void> {
+  agentGroupId = gid;
+  if (gid === null) {
+    await chrome.storage.local.remove(GROUP_ID_STORAGE_KEY).catch(() => {});
+  } else {
+    await chrome.storage.local.set({ [GROUP_ID_STORAGE_KEY]: gid }).catch(() => {});
   }
+}
+
+async function retryEditable<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/cannot be edited right now/i.test(msg) || attempt === 4) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  throw new Error('Tabs cannot be edited right now');
+}
+
+function ensureAgentTabGroup(tabId: number): Promise<void> {
+  const task = tabGroupQueue.then(async () => {
+    try {
+      await chrome.tabs.update(tabId, { autoDiscardable: false });
+    } catch {
+      // ignore
+    }
+
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      const existingId = await loadPersistedGroupId();
+      if (existingId !== null) {
+        try {
+          const group = await chrome.tabGroups.get(existingId);
+          if (group.windowId === tab.windowId) {
+            await retryEditable(() => chrome.tabs.group({ tabIds: [tabId], groupId: existingId }));
+            return;
+          }
+        } catch {
+          await persistGroupId(null);
+        }
+      }
+      const gid = await retryEditable(() =>
+        chrome.tabs.group({
+          tabIds: [tabId],
+          createProperties: { windowId: tab.windowId },
+        }),
+      );
+      await persistGroupId(gid);
+      await chrome.tabGroups.update(gid, { title: GROUP_TITLE, color: 'blue' }).catch(() => {});
+    } catch {
+      // Tab grouping might not be available in all window types
+    }
+  });
+  tabGroupQueue = task.catch(() => {});
+  return task;
 }
 
 async function injectOverlay(tabId: number): Promise<void> {
@@ -244,57 +292,70 @@ async function evalOverlay(tabId: number, expression: string): Promise<void> {
 
 async function attachTab(tabId: number): Promise<void> {
   if (attachedTabs.has(tabId)) return;
-  const currentTab = await chrome.tabs.get(tabId).catch(() => null);
-  if (currentTab?.url) {
-    await assertUrlAllowed(currentTab.url);
+  const inflight = attachInFlight.get(tabId);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+    if (currentTab?.url) {
+      await assertUrlAllowed(currentTab.url);
+    }
+    const target = { tabId };
+    await chrome.debugger.attach(target, '1.3');
+    attachedTabs.add(tabId);
+    tabControlMode.set(tabId, 'agent');
+
+    await chrome.debugger.sendCommand(target, 'Page.enable').catch(() => {});
+    await chrome.debugger.sendCommand(target, 'Runtime.enable').catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, 'Network.enable', {
+        maxTotalBufferSize: 10_000_000,
+        maxResourceBufferSize: 5_000_000,
+        maxPostDataSize: 65_536,
+      })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, 'Page.setLifecycleEventsEnabled', { enabled: true })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, 'WebAuthn.enable', { enableUI: false })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, 'FedCm.enable', { disableRejectionDelay: true })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, 'Target.setAutoAttach', {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      })
+      .catch(() => {});
+
+    await ensureAgentTabGroup(tabId);
+    await injectOverlay(tabId);
+    await evalOverlay(
+      tabId,
+      `window.__batonOverlay?.setState(${JSON.stringify({
+        shown: true,
+        active: false,
+        mode: 'agent_idle',
+      })})`,
+    );
+  })();
+
+  attachInFlight.set(tabId, task);
+  try {
+    await task;
+  } finally {
+    attachInFlight.delete(tabId);
   }
-  const target = { tabId };
-  await chrome.debugger.attach(target, '1.3');
-  attachedTabs.add(tabId);
-  tabControlMode.set(tabId, 'agent');
-
-  await chrome.debugger.sendCommand(target, 'Page.enable').catch(() => {});
-  await chrome.debugger.sendCommand(target, 'Runtime.enable').catch(() => {});
-  await chrome.debugger
-    .sendCommand(target, 'Network.enable', {
-      maxTotalBufferSize: 10_000_000,
-      maxResourceBufferSize: 5_000_000,
-      maxPostDataSize: 65_536,
-    })
-    .catch(() => {});
-  await chrome.debugger
-    .sendCommand(target, 'Page.setLifecycleEventsEnabled', { enabled: true })
-    .catch(() => {});
-  await chrome.debugger
-    .sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true })
-    .catch(() => {});
-  await chrome.debugger
-    .sendCommand(target, 'WebAuthn.enable', { enableUI: false })
-    .catch(() => {});
-  await chrome.debugger
-    .sendCommand(target, 'FedCm.enable', { disableRejectionDelay: true })
-    .catch(() => {});
-  await chrome.debugger
-    .sendCommand(target, 'Target.setAutoAttach', {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    })
-    .catch(() => {});
-
-  await ensureAgentTabGroup(tabId);
-  await injectOverlay(tabId);
-  await evalOverlay(
-    tabId,
-    `window.__batonOverlay?.setState(${JSON.stringify({
-      shown: true,
-      active: false,
-      mode: 'agent_idle',
-    })})`,
-  );
 }
 
 async function detachTab(tabId: number): Promise<void> {
+  agentCreatedTabs.delete(tabId);
   tabControlMode.delete(tabId);
   inputBracketDepth.delete(tabId);
   inputPassingCount.delete(tabId);
@@ -337,6 +398,7 @@ async function handleHostCall(
       const active = params.active !== false;
       const created = await chrome.tabs.create({ url, active });
       if (created.id == null) throw new Error('Failed to create tab');
+      agentCreatedTabs.add(created.id);
       await attachTab(created.id);
       return {
         tabId: created.id,
@@ -804,9 +866,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       const target = source.sessionId
         ? { tabId, sessionId: source.sessionId }
         : { tabId };
+      const accept =
+        type === 'alert' || (type === 'beforeunload' && agentCreatedTabs.has(tabId));
       void chrome.debugger
         .sendCommand(target, 'Page.handleJavaScriptDialog', {
-          accept: type === 'alert' || type === 'beforeunload',
+          accept,
         })
         .catch(() => {});
     }
@@ -899,6 +963,16 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         targetId: p.targetInfo.targetId ?? p.sessionId,
         url: p.targetInfo.url ?? '',
       });
+      const childTarget = { tabId, sessionId: p.sessionId };
+      void chrome.debugger.sendCommand(childTarget, 'Page.enable').catch(() => {});
+      void chrome.debugger.sendCommand(childTarget, 'Runtime.enable').catch(() => {});
+      void chrome.debugger
+        .sendCommand(childTarget, 'Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        })
+        .catch(() => {});
     }
   }
 
@@ -909,7 +983,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }
   }
 
-  if (method === 'Page.frameNavigated') {
+  if (method === 'Page.frameNavigated' && !source.sessionId) {
     const frame = (params as { frame?: { parentId?: string } } | undefined)?.frame;
     if (frame && !frame.parentId) {
       overlayContextIds.delete(tabId);
@@ -941,6 +1015,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
   if (tabId == null) return;
   attachedTabs.delete(tabId);
+  agentCreatedTabs.delete(tabId);
   tabControlMode.delete(tabId);
   inputBracketDepth.delete(tabId);
   inputPassingCount.delete(tabId);
@@ -950,9 +1025,12 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   sendToServer({ type: 'tab.detached', tabId, reason });
 });
 
-chrome.tabs.onActivated.addListener(({ tabId: activeTabId }) => {
-  for (const tabId of attachedTabs) {
-    if (tabId !== activeTabId && tabControlMode.get(tabId) === 'user') {
+chrome.tabs.onActivated.addListener(({ tabId: activeTabId, windowId: activeWindowId }) => {
+  void (async () => {
+    for (const tabId of attachedTabs) {
+      if (tabId === activeTabId || tabControlMode.get(tabId) !== 'user') continue;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab || tab.windowId !== activeWindowId) continue;
       tabControlMode.set(tabId, 'agent');
       void chrome.debugger
         .sendCommand({ tabId }, 'WebAuthn.enable', { enableUI: false })
@@ -967,11 +1045,12 @@ chrome.tabs.onActivated.addListener(({ tabId: activeTabId }) => {
       );
       sendToServer({ type: 'takeover.userResumed', tabId, reason: 'tab_switched' });
     }
-  }
+  })();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
+  agentCreatedTabs.delete(tabId);
   tabControlMode.delete(tabId);
   inputBracketDepth.delete(tabId);
   inputPassingCount.delete(tabId);

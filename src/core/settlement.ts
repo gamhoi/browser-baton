@@ -6,6 +6,7 @@ export interface TabLifecycleState {
   loading: boolean;
   lastNavTs: number;
   lastUrl?: string;
+  mainFrameId?: string;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -17,7 +18,8 @@ export class TabLifecycleTracker {
   private readonly states = new Map<number, TabLifecycleState>();
 
   constructor(private readonly transport: CdpTransport) {
-    this.transport.onEvent(({ tabId, method, params }) => {
+    this.transport.onEvent(({ tabId, method, params, sessionId }) => {
+      if (sessionId) return;
       this.handleCdpEvent(tabId, method, params);
     });
   }
@@ -31,6 +33,14 @@ export class TabLifecycleTracker {
     return st;
   }
 
+  private isMainFrameEvent(
+    st: TabLifecycleState,
+    params?: Record<string, unknown>,
+  ): boolean {
+    const frameId = typeof params?.frameId === 'string' ? params.frameId : undefined;
+    return !st.mainFrameId || !frameId || frameId === st.mainFrameId;
+  }
+
   private handleCdpEvent(
     tabId: number,
     method: string,
@@ -40,12 +50,19 @@ export class TabLifecycleTracker {
 
     switch (method) {
       case 'Page.frameStartedLoading': {
-        st.loading = true;
+        if (this.isMainFrameEvent(st, params)) {
+          st.loading = true;
+        }
         break;
       }
       case 'Page.frameNavigated': {
-        const frame = params?.frame as { parentId?: string; url?: string } | undefined;
+        const frame = params?.frame as
+          | { id?: string; parentId?: string; url?: string }
+          | undefined;
         if (!frame?.parentId) {
+          if (typeof frame?.id === 'string' && frame.id) {
+            st.mainFrameId = frame.id;
+          }
           st.navSeq += 1;
           st.loading = true;
           st.lastNavTs = Date.now();
@@ -53,14 +70,31 @@ export class TabLifecycleTracker {
         }
         break;
       }
-      case 'Page.frameStoppedLoading':
+      case 'Page.navigatedWithinDocument': {
+        if (this.isMainFrameEvent(st, params)) {
+          st.navSeq += 1;
+          st.lastNavTs = Date.now();
+          if (typeof params?.url === 'string' && params.url) {
+            st.lastUrl = params.url;
+          }
+        }
+        break;
+      }
+      case 'Page.frameStoppedLoading': {
+        if (this.isMainFrameEvent(st, params)) {
+          st.loading = false;
+        }
+        break;
+      }
+      case 'Page.domContentEventFired':
       case 'Page.loadEventFired': {
         st.loading = false;
         break;
       }
       case 'Page.lifecycleEvent': {
+        if (!this.isMainFrameEvent(st, params)) break;
         const name = params?.name;
-        if (name === 'load' || name === 'networkIdle') {
+        if (name === 'load' || name === 'DOMContentLoaded' || name === 'networkIdle') {
           st.loading = false;
         }
         break;
@@ -111,6 +145,7 @@ export class TabLifecycleTracker {
     while (Date.now() < deadline) {
       const stillLoading = this.isLoading(tabId);
       let readyState: string | undefined;
+      let evalFailed = false;
       try {
         const res = await this.transport.send<{ result?: { value?: string } }>(
           tabId,
@@ -123,10 +158,11 @@ export class TabLifecycleTracker {
         const rawVal = res?.result?.value;
         readyState = typeof rawVal === 'string' ? rawVal : undefined;
       } catch {
+        evalFailed = true;
         readyState = undefined;
       }
 
-      if (!stillLoading && (readyState === 'complete' || readyState === undefined)) {
+      if (!stillLoading && !evalFailed && readyState === 'complete') {
         completed = true;
         break;
       }
@@ -153,8 +189,8 @@ export class TabLifecycleTracker {
             resolve(v);
           };
           const timer = setTimeout(() => finish(document.visibilityState === 'hidden'), ${bounded});
-          if (typeof requestAnimationFrame !== 'function') {
-            finish(false);
+          if (document.visibilityState === 'hidden' || typeof requestAnimationFrame !== 'function') {
+            finish(document.visibilityState === 'hidden');
             return;
           }
           frame = requestAnimationFrame(() => {
@@ -228,6 +264,7 @@ export class TabLifecycleTracker {
 
     while (Date.now() < deadline) {
       let readyState: string | undefined;
+      let evalFailed = false;
       try {
         const res = await this.transport.send<{ result?: { value?: string } }>(
           tabId,
@@ -240,12 +277,11 @@ export class TabLifecycleTracker {
         const rawVal = res?.result?.value;
         readyState = typeof rawVal === 'string' ? rawVal : undefined;
       } catch {
+        evalFailed = true;
         readyState = undefined;
       }
 
-      const settled =
-        !this.isLoading(tabId) &&
-        (readyState === 'complete' || readyState === undefined);
+      const settled = !this.isLoading(tabId) && !evalFailed && readyState === 'complete';
 
       if (settled) {
         if (idleSince === null) idleSince = Date.now();

@@ -115,7 +115,7 @@ export class BrowserCoreEngine {
         });
       } else if (ev.method === 'FedCm.dialogClosed') {
         this.activeNativeDialogByTab.delete(ev.tabId);
-      } else if (ev.method === 'Page.frameNavigated') {
+      } else if (ev.method === 'Page.frameNavigated' && !ev.sessionId) {
         const frame = (ev.params as { frame?: { parentId?: string } } | undefined)?.frame;
         if (frame && !frame.parentId) {
           this.activeNativeDialogByTab.delete(ev.tabId);
@@ -128,6 +128,12 @@ export class BrowserCoreEngine {
     });
     this.transport.onUserPaused?.(({ tabId }) => {
       this.userPausedTabs.add(tabId);
+      for (const [approvalId, waiter] of this.approvalWaiters.entries()) {
+        if (waiter.tabId === tabId) {
+          this.approvalWaiters.delete(approvalId);
+          waiter.resolve(false);
+        }
+      }
     });
     this.transport.onUserResumed?.(({ tabId, reason }) => {
       this.userPausedTabs.delete(tabId);
@@ -891,6 +897,7 @@ export class BrowserCoreEngine {
         targetSessionId = entry.sessionId;
         const resolved = await resolveActionablePoint(this.transport, tabId, entry, {
           allowDisabled: true,
+          allowLabelFallback: false,
         });
         if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
           if (resolved.obscuredBy) {
@@ -1118,7 +1125,8 @@ export class BrowserCoreEngine {
                     el = el.shadowRoot.activeElement;
                   }
                   if (!el) return { hasValue: false };
-                  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                  const tag = el.nodeType === 1 ? String(el.tagName || '').toLowerCase() : '';
+                  if (tag === 'input' || tag === 'textarea') {
                     return { hasValue: true, value: String(el.value ?? '') };
                   }
                   if (el.isContentEditable) {
@@ -1138,7 +1146,7 @@ export class BrowserCoreEngine {
 
         const beforeRead = await readActiveElementValue();
 
-        if (options.clear) {
+        if (options.clear ?? true) {
           await this.transport
             .send(tabId, 'Runtime.evaluate', {
               expression: `(() => {
@@ -1147,18 +1155,25 @@ export class BrowserCoreEngine {
                   el = el.shadowRoot.activeElement;
                 }
                 if (!el) return false;
-                if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && typeof el.select === 'function') {
+                const tag = el.nodeType === 1 ? String(el.tagName || '').toLowerCase() : '';
+                if ((tag === 'input' || tag === 'textarea') && typeof el.select === 'function') {
                   el.select();
                   return true;
                 }
                 if (el.isContentEditable && el.ownerDocument) {
                   const sel = el.ownerDocument.getSelection();
                   if (sel) {
-                    const range = el.ownerDocument.createRange();
-                    range.selectNodeContents(el);
-                    sel.removeAllRanges();
-                    sel.addRange(range);
-                    return true;
+                    if (typeof sel.setBaseAndExtent === 'function') {
+                      try {
+                        sel.setBaseAndExtent(el, 0, el, el.childNodes ? el.childNodes.length : 0);
+                        return true;
+                      } catch {}
+                    }
+                    if (typeof el.ownerDocument.execCommand === 'function') {
+                      try {
+                        return el.ownerDocument.execCommand('selectAll', false);
+                      } catch {}
+                    }
                   }
                 }
                 return false;
@@ -1311,6 +1326,29 @@ export class BrowserCoreEngine {
         };
       }
 
+      const resolved = await resolveActionablePoint(this.transport, tabId, entry, {
+        allowLabelFallback: false,
+      });
+      if (!resolved.actionable) {
+        if (resolved.obscuredBy) {
+          return {
+            kind: 'obscuredBy',
+            action: 'select',
+            tabId,
+            obscuredBy: resolved.obscuredBy,
+            reason: resolved.reason,
+            message: `Element ${options.ref} is obscured by <${resolved.obscuredBy.tag}>.`,
+          };
+        }
+        return {
+          kind: 'actionRefused',
+          action: 'select',
+          tabId,
+          reason: resolved.reason ?? 'not_actionable',
+          message: `Element ${options.ref} is not actionable (${resolved.reason}).`,
+        };
+      }
+
       const before = this.lifecycle.snapshotState(tabId);
       const receipt = await selectNativeOption(
         this.transport,
@@ -1347,6 +1385,7 @@ export class BrowserCoreEngine {
       return this.pausedReceipt('press', tabId);
     }
     return this.withInputBracket(tabId, `Pressing ${options.key}…`, async () => {
+      let targetSessionId: string | undefined;
       if (options.ref) {
         const entry = this.refs.resolve(tabId, options.ref);
         if (!entry) {
@@ -1357,6 +1396,7 @@ export class BrowserCoreEngine {
             message: `Unknown or stale element ref "${options.ref}".`,
           };
         }
+        targetSessionId = entry.sessionId;
         await this.transport.send(
           tabId,
           'DOM.focus',
@@ -1366,7 +1406,9 @@ export class BrowserCoreEngine {
       }
 
       const before = this.lifecycle.snapshotState(tabId);
-      await pressKeyChord(this.transport, tabId, options.key);
+      await pressKeyChord(this.transport, tabId, options.key, {
+        sessionId: targetSessionId,
+      });
       const settled = await this.lifecycle.waitForSettlement(tabId, before, {
         timeoutMs: 4000,
         minWaitMs: 120,
@@ -1404,6 +1446,7 @@ export class BrowserCoreEngine {
       return this.pausedReceipt('scroll', tabId);
     }
     return this.withInputBracket(tabId, 'Scrolling…', async () => {
+      let moved = true;
       if (options.ref) {
         const entry = this.refs.resolve(tabId, options.ref);
         if (!entry) {
@@ -1421,13 +1464,14 @@ export class BrowserCoreEngine {
           entry.sessionId,
         );
       } else {
-        await scrollView(this.transport, tabId, {
+        const scrollRes = await scrollView(this.transport, tabId, {
           direction: options.direction,
           pixels: options.pixels,
           edge: options.edge,
           x: options.x,
           y: options.y,
         });
+        moved = scrollRes.moved;
       }
 
       await sleep(140);
@@ -1439,7 +1483,7 @@ export class BrowserCoreEngine {
         kind: 'finished',
         action: 'scroll',
         tabId,
-        changed: true,
+        changed: moved,
         observation,
       };
     });
@@ -1462,7 +1506,18 @@ export class BrowserCoreEngine {
     if (!options.ref) {
       const expr =
         kind === 'html'
-          ? 'document.documentElement ? document.documentElement.outerHTML : ""'
+          ? `(() => {
+              if (!document.documentElement) return '';
+              try {
+                const clone = document.documentElement.cloneNode(true);
+                for (const inp of clone.querySelectorAll('input[type="password" i]')) {
+                  if (inp.hasAttribute('value')) inp.setAttribute('value', '[redacted]');
+                }
+                return clone.outerHTML || '';
+              } catch {
+                return document.documentElement.outerHTML || '';
+              }
+            })()`
           : 'document.body ? document.body.innerText : ""';
       const res = await this.transport.send<{ result?: { value?: unknown } }>(
         tabId,
@@ -1496,16 +1551,44 @@ export class BrowserCoreEngine {
         {
           objectId,
           functionDeclaration: `function(readKind, attrName) {
-            if (readKind === 'html') return String(this.outerHTML ?? '');
+            const tag = String(this.tagName || '').toLowerCase();
+            if (readKind === 'html') {
+              try {
+                const clone = this.cloneNode(true);
+                if (tag === 'input' && String(clone.type || '').toLowerCase() === 'password' && clone.hasAttribute('value')) {
+                  clone.setAttribute('value', '[redacted]');
+                }
+                if (clone.querySelectorAll) {
+                  for (const inp of clone.querySelectorAll('input[type="password" i]')) {
+                    if (inp.hasAttribute('value')) inp.setAttribute('value', '[redacted]');
+                  }
+                }
+                return String(clone.outerHTML ?? '');
+              } catch {
+                return String(this.outerHTML ?? '');
+              }
+            }
             if (readKind === 'value') {
+              let sec = '';
+              try {
+                sec = getComputedStyle(this).getPropertyValue('-webkit-text-security');
+              } catch {}
+              if (
+                (tag === 'input' && String(this.type || '').toLowerCase() === 'password') ||
+                (sec && sec !== 'none')
+              ) {
+                return '[redacted]';
+              }
+              if (tag === 'select' && this.multiple && this.selectedOptions) {
+                return Array.from(this.selectedOptions).map((o) => String(o.value ?? '')).join(', ');
+              }
               if ('value' in this) return String(this.value ?? '');
               if (this.isContentEditable) return String(this.innerText ?? '');
               return '';
             }
             if (readKind === 'checked') {
-              const isNativeCheck =
-                this instanceof HTMLInputElement &&
-                (this.type === 'checkbox' || this.type === 'radio');
+              const type = String(this.type || '').toLowerCase();
+              const isNativeCheck = tag === 'input' && (type === 'checkbox' || type === 'radio');
               if (isNativeCheck) return Boolean(this.checked) ? 'true' : 'false';
               const ariaChecked = this.getAttribute && this.getAttribute('aria-checked');
               const ariaPressed = this.getAttribute && this.getAttribute('aria-pressed');
@@ -1513,6 +1596,18 @@ export class BrowserCoreEngine {
             }
             if (readKind === 'attribute') {
               if (!attrName || !this.getAttribute) return '';
+              if (String(attrName).toLowerCase() === 'value') {
+                let sec = '';
+                try {
+                  sec = getComputedStyle(this).getPropertyValue('-webkit-text-security');
+                } catch {}
+                if (
+                  (tag === 'input' && String(this.type || '').toLowerCase() === 'password') ||
+                  (sec && sec !== 'none')
+                ) {
+                  return '[redacted]';
+                }
+              }
               const val = this.getAttribute(attrName);
               return val === null ? '' : String(val);
             }
@@ -1581,15 +1676,15 @@ export class BrowserCoreEngine {
           const role = (this.getAttribute && this.getAttribute('role')) || '';
           const lowerRole = String(role).toLowerCase();
           const hasAriaChecked = Boolean(this.hasAttribute && this.hasAttribute('aria-checked'));
-          const isNative =
-            this instanceof HTMLInputElement &&
-            (String(this.type || '').toLowerCase() === 'checkbox' ||
-              String(this.type || '').toLowerCase() === 'radio');
+          const tag = String(this.tagName || '').toLowerCase();
+          const type = String(this.type || '').toLowerCase();
+          const isNative = tag === 'input' && (type === 'checkbox' || type === 'radio');
+          const matchesDisabled = Boolean(this.matches && this.matches(':disabled'));
           if (isNative) {
             return {
               checkable: true,
               checked: Boolean(this.checked),
-              disabled: Boolean(this.disabled),
+              disabled: Boolean(this.disabled) || matchesDisabled,
             };
           }
           const checkableRoles = [
@@ -1598,15 +1693,17 @@ export class BrowserCoreEngine {
             'menuitemcheckbox',
             'radio',
             'menuitemradio',
-            'option',
           ];
           if (hasAriaChecked || checkableRoles.includes(lowerRole)) {
+            const ariaVal = this.getAttribute ? this.getAttribute('aria-checked') : null;
+            const checked = ariaVal === 'true' ? true : ariaVal === 'false' ? false : null;
             return {
               checkable: true,
-              checked: (this.getAttribute && this.getAttribute('aria-checked')) === 'true',
+              checked,
               disabled:
                 (this.getAttribute && this.getAttribute('aria-disabled')) === 'true' ||
-                Boolean(this.disabled),
+                Boolean(this.disabled) ||
+                matchesDisabled,
             };
           }
           return { checkable: false, checked: false, disabled: false };
@@ -1614,7 +1711,7 @@ export class BrowserCoreEngine {
 
         const probeRes = await this.transport.send<{
           result?: {
-            value?: { checkable: boolean; checked: boolean; disabled: boolean };
+            value?: { checkable: boolean; checked: boolean | null; disabled: boolean };
           };
         }>(
           tabId,
@@ -1662,62 +1759,82 @@ export class BrowserCoreEngine {
           };
         }
 
-        const resolved = await resolveActionablePoint(this.transport, tabId, entry);
-        if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
-          if (resolved.obscuredBy) {
+        let afterChecked = probe.checked;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const resolved = await resolveActionablePoint(this.transport, tabId, entry);
+          if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
+            if (resolved.obscuredBy) {
+              return {
+                kind: 'obscuredBy',
+                action: 'check',
+                tabId,
+                obscuredBy: resolved.obscuredBy,
+                reason: resolved.reason,
+                message: `Element ${options.ref} is obscured by <${resolved.obscuredBy.tag}>.`,
+              };
+            }
             return {
-              kind: 'obscuredBy',
+              kind: 'actionRefused',
               action: 'check',
               tabId,
-              obscuredBy: resolved.obscuredBy,
-              reason: resolved.reason,
-              message: `Element ${options.ref} is obscured by <${resolved.obscuredBy.tag}>.`,
+              reason: resolved.reason ?? 'not_actionable',
+              message: `Element ${options.ref} is not actionable (${resolved.reason}).`,
             };
           }
+
+          const before = this.lifecycle.snapshotState(tabId);
+          const targetPoint = { x: resolved.x, y: resolved.y };
+          const from = this.lastPointerByTab.get(tabId) ?? {
+            x: Math.max(0, targetPoint.x - 100),
+            y: Math.max(0, targetPoint.y - 60),
+          };
+          const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+            motionProfile: 'subtle',
+            sessionId: entry.sessionId,
+          });
+          this.lastPointerByTab.set(tabId, landed);
+
+          await this.lifecycle.waitForSettlement(tabId, before, {
+            timeoutMs: 2500,
+            minWaitMs: 80,
+          });
+
+          const afterObjectId = await resolveElementObjectId(this.transport, tabId, entry);
+          if (afterObjectId) {
+            const afterRes = await this.transport
+              .send<{
+                result?: {
+                  value?: { checkable: boolean; checked: boolean | null; disabled: boolean };
+                };
+              }>(
+                tabId,
+                'Runtime.callFunctionOn',
+                {
+                  objectId: afterObjectId,
+                  functionDeclaration: probeFn,
+                  returnByValue: true,
+                },
+                entry.sessionId,
+              )
+              .catch(() => undefined);
+            if (afterRes?.result?.value?.checkable) {
+              afterChecked = afterRes.result.value.checked;
+            }
+          }
+          if (afterChecked === options.checked) {
+            break;
+          }
+        }
+
+        if (afterChecked !== options.checked) {
           return {
             kind: 'actionRefused',
             action: 'check',
             tabId,
-            reason: resolved.reason ?? 'not_actionable',
-            message: `Element ${options.ref} is not actionable (${resolved.reason}).`,
+            reason: 'toggle_failed',
+            observedValue: String(afterChecked),
+            message: `Element ${options.ref} did not reach checked=${options.checked} after two attempts (current=${afterChecked}).`,
           };
-        }
-
-        const targetPoint = { x: resolved.x, y: resolved.y };
-        const from = this.lastPointerByTab.get(tabId) ?? {
-          x: Math.max(0, targetPoint.x - 100),
-          y: Math.max(0, targetPoint.y - 60),
-        };
-        const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
-          motionProfile: 'subtle',
-          sessionId: entry.sessionId,
-        });
-        this.lastPointerByTab.set(tabId, landed);
-
-        await sleep(120);
-
-        const afterObjectId = await resolveElementObjectId(this.transport, tabId, entry);
-        let afterChecked = probe.checked;
-        if (afterObjectId) {
-          const afterRes = await this.transport
-            .send<{
-              result?: {
-                value?: { checkable: boolean; checked: boolean; disabled: boolean };
-              };
-            }>(
-              tabId,
-              'Runtime.callFunctionOn',
-              {
-                objectId: afterObjectId,
-                functionDeclaration: probeFn,
-                returnByValue: true,
-              },
-              entry.sessionId,
-            )
-            .catch(() => undefined);
-          if (afterRes?.result?.value?.checkable) {
-            afterChecked = afterRes.result.value.checked;
-          }
         }
 
         const observation = options.observeAfter
@@ -1818,12 +1935,127 @@ export class BrowserCoreEngine {
       const existingTabIds = new Set(initialTabs.map((t) => t.tabId));
       const followedTabIds = new Set<number>([tabId]);
       const openedPopupTabIds = new Set<number>();
+      const fetchEnabledTargets = new Map<string, { tabId: number; sessionId?: string }>();
+
+      const enableFetchOnTab = async (tId: number, sessionId?: string) => {
+        const key = `${tId}:${sessionId ?? ''}`;
+        if (fetchEnabledTargets.has(key)) return;
+        fetchEnabledTargets.set(key, { tabId: tId, sessionId });
+        await this.transport
+          .send(
+            tId,
+            'Fetch.enable',
+            { patterns: [{ urlPattern: '*', requestStage: 'Response' }] },
+            sessionId,
+          )
+          .catch(() => {});
+      };
 
       let dlEvent: { tabId: number; url?: string; suggestedFilename?: string } | null = null;
+      let fetchCaptured: { url?: string; suggestedFilename?: string; base64?: string } | null = null;
+      let fetchCapturePromise: Promise<void> | null = null;
       let windowOpenUrl: string | undefined;
       let windowOpenAt: number | undefined;
       let formSubmitted = false;
       const unsubscribe = this.transport.onEvent((ev) => {
+        if (followedTabIds.has(ev.tabId) && ev.method === 'Fetch.requestPaused') {
+          const p = (ev.params ?? {}) as {
+            requestId?: string;
+            request?: { url?: string };
+            responseStatusCode?: number;
+            responseHeaders?: Array<{ name?: string; value?: string }>;
+          };
+          const requestId = p.requestId;
+          if (!requestId) return;
+          const status = p.responseStatusCode ?? 0;
+          const cdHeader = p.responseHeaders?.find(
+            (h) => String(h.name ?? '').toLowerCase() === 'content-disposition',
+          )?.value;
+          const isAttachment =
+            typeof cdHeader === 'string' &&
+            /\battachment\b/i.test(cdHeader) &&
+            status >= 200 &&
+            status < 300;
+          if (isAttachment && !fetchCaptured && !fetchCapturePromise) {
+            fetchCapturePromise = (async () => {
+              let handle: string | undefined;
+              try {
+                const streamRes = await this.transport.send<{ stream?: string }>(
+                  ev.tabId,
+                  'Fetch.takeResponseBodyAsStream',
+                  { requestId },
+                  ev.sessionId,
+                );
+                handle = streamRes?.stream;
+                if (handle) {
+                  const chunks: Buffer[] = [];
+                  let totalBytes = 0;
+                  const maxBytes = 50 * 1024 * 1024;
+                  let eof = false;
+                  while (!eof && totalBytes < maxBytes) {
+                    const part = await this.transport.send<{
+                      data?: string;
+                      base64Encoded?: boolean;
+                      eof?: boolean;
+                    }>(
+                      ev.tabId,
+                      'IO.read',
+                      { handle, size: 1024 * 1024 },
+                      ev.sessionId,
+                    );
+                    if (part?.data) {
+                      const buf = Buffer.from(
+                        part.data,
+                        part.base64Encoded ? 'base64' : 'utf8',
+                      );
+                      chunks.push(buf);
+                      totalBytes += buf.byteLength;
+                    }
+                    eof = Boolean(part?.eof);
+                  }
+                  fetchCaptured = {
+                    url: p.request?.url,
+                    suggestedFilename: parseContentDispositionFilename(cdHeader ?? null),
+                    base64: Buffer.concat(chunks).toString('base64'),
+                  };
+                  await this.transport
+                    .send(
+                      ev.tabId,
+                      'Fetch.failRequest',
+                      { requestId, errorReason: 'Aborted' },
+                      ev.sessionId,
+                    )
+                    .catch(() =>
+                      this.transport
+                        .send(ev.tabId, 'Fetch.continueResponse', { requestId }, ev.sessionId)
+                        .catch(() => {}),
+                    );
+                  return;
+                }
+              } catch {
+                // fall through to continueResponse
+              } finally {
+                if (handle) {
+                  await this.transport
+                    .send(ev.tabId, 'IO.close', { handle }, ev.sessionId)
+                    .catch(() => {});
+                }
+              }
+              await this.transport
+                .send(ev.tabId, 'Fetch.continueResponse', { requestId }, ev.sessionId)
+                .catch(() => {});
+            })();
+            return;
+          }
+          void this.transport
+            .send(ev.tabId, 'Fetch.continueResponse', { requestId }, ev.sessionId)
+            .catch(() =>
+              this.transport
+                .send(ev.tabId, 'Fetch.continueRequest', { requestId }, ev.sessionId)
+                .catch(() => {}),
+            );
+          return;
+        }
         if (followedTabIds.has(ev.tabId) && ev.method === 'Page.downloadWillBegin') {
           const p = ev.params as { url?: string; suggestedFilename?: string } | undefined;
           dlEvent = { tabId: ev.tabId, url: p?.url, suggestedFilename: p?.suggestedFilename };
@@ -1835,6 +2067,11 @@ export class BrowserCoreEngine {
           }
         }
       });
+
+      await enableFetchOnTab(tabId);
+      if (targetSessionId) {
+        await enableFetchOnTab(tabId, targetSessionId);
+      }
 
       const installTtlMs = timeoutMs + 2000;
       await this.transport
@@ -1862,12 +2099,12 @@ export class BrowserCoreEngine {
                 if (!m) return null;
                 const head = m[1].trim();
                 const body = m[2];
-                const isBase64 = /;\s*base64$/i.test(head);
-                if (isBase64) return body;
-                const decoded = body.replace(/%([0-9a-f]{2})/gi, (_, hex) =>
+                const isBase64 = /;\\s*base64$/i.test(head);
+                const percentDecoded = body.replace(/%([0-9a-f]{2})/gi, (_, hex) =>
                   String.fromCharCode(parseInt(hex, 16))
                 );
-                return btoa(decoded);
+                if (isBase64) return percentDecoded.replace(/\\s+/g, '');
+                return btoa(percentDecoded);
               };
               const captureUrl = (url, filename) => {
                 if (/^data:/i.test(url)) {
@@ -1897,7 +2134,14 @@ export class BrowserCoreEngine {
               const onClick = (ev) => {
                 const path = ev.composedPath ? ev.composedPath() : [];
                 const a =
-                  path.find((node) => node instanceof HTMLAnchorElement && node.hasAttribute('href')) ||
+                  path.find(
+                    (node) =>
+                      node &&
+                      node.nodeType === 1 &&
+                      String(node.tagName || '').toLowerCase() === 'a' &&
+                      node.hasAttribute &&
+                      node.hasAttribute('href'),
+                  ) ||
                   (ev.target && ev.target.closest ? ev.target.closest('a[href]') : null);
                 if (!a || !a.hasAttribute('download')) return;
                 const href = a.href || a.getAttribute('href') || '';
@@ -2051,6 +2295,14 @@ export class BrowserCoreEngine {
         };
 
         while (Date.now() < deadline) {
+          if (fetchCapturePromise) {
+            await fetchCapturePromise;
+            fetchCapturePromise = null;
+          }
+          if (fetchCaptured) {
+            capturedResult = fetchCaptured;
+            break;
+          }
           if (dlEvent) {
             const evSnapshot = dlEvent as {
               tabId: number;
@@ -2103,6 +2355,7 @@ export class BrowserCoreEngine {
                 if (!followedTabIds.has(t.tabId)) {
                   followedTabIds.add(t.tabId);
                   await this.ensureAttached(t.tabId).catch(() => {});
+                  await enableFetchOnTab(t.tabId);
                 }
               }
             }
@@ -2140,10 +2393,15 @@ export class BrowserCoreEngine {
             const commaIdx = url.indexOf(',');
             if (commaIdx !== -1) {
               const meta = url.slice(0, commaIdx);
-              const body = url.slice(commaIdx + 1);
-              base64 = meta.includes(';base64')
-                ? body
-                : Buffer.from(decodeURIComponent(body), 'utf8').toString('base64');
+              const rawBody = url.slice(commaIdx + 1);
+              const hashIdx = rawBody.indexOf('#');
+              const body = hashIdx === -1 ? rawBody : rawBody.slice(0, hashIdx);
+              const percentDecoded = body.replace(/%([0-9a-f]{2})/gi, (_, hex: string) =>
+                String.fromCharCode(parseInt(hex, 16)),
+              );
+              base64 = /;\s*base64$/i.test(meta.trim())
+                ? percentDecoded.replace(/\s+/g, '')
+                : Buffer.from(percentDecoded, 'latin1').toString('base64');
             }
           } else if (/^https?:\/\//i.test(url) || /^blob:/i.test(url)) {
             const fetchRes = await this.transport
@@ -2266,6 +2524,11 @@ export class BrowserCoreEngine {
         };
       } finally {
         unsubscribe();
+        for (const target of fetchEnabledTargets.values()) {
+          await this.transport
+            .send(target.tabId, 'Fetch.disable', {}, target.sessionId)
+            .catch(() => {});
+        }
         if (windowOpenUrl !== undefined || formSubmitted) {
           const finalTabs = await this.listTabs().catch(() => [] as TabInfo[]);
           for (const t of finalTabs) {
@@ -2361,10 +2624,16 @@ export class BrowserCoreEngine {
       }
       const parts = uploads.get(tok) ?? [];
       uploads.delete(tok);
-      const transfer = new DataTransfer();
+      const view =
+        (this && this.ownerDocument && this.ownerDocument.defaultView) || globalThis;
+      const DataTransferCtor = view.DataTransfer || DataTransfer;
+      const FileCtor = view.File || File;
+      const EventCtor = view.Event || Event;
+      const DragEventCtor = view.DragEvent || DragEvent;
+      const transfer = new DataTransferCtor();
       if (step === 'assign') {
         const input = this;
-        const Input = globalThis.HTMLInputElement;
+        const Input = view.HTMLInputElement || globalThis.HTMLInputElement;
         if (
           typeof Input !== 'function' ||
           !(input instanceof Input) ||
@@ -2376,23 +2645,31 @@ export class BrowserCoreEngine {
         if (value.length > 1 && !input.multiple) return { status: 'single_file_input' };
         for (let i = 0; i < value.length; i++) {
           const meta = value[i];
-          const file = new File(parts[i] ?? [], meta.name, meta.type ? { type: meta.type } : {});
+          const file = new FileCtor(
+            parts[i] ?? [],
+            meta.name,
+            meta.type ? { type: meta.type } : {},
+          );
           if (file.size !== meta.size) return { status: 'size_mismatch' };
           transfer.items.add(file);
         }
         input.files = transfer.files;
-        input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
+        input.dispatchEvent(new EventCtor('input', { bubbles: true, composed: true }));
+        input.dispatchEvent(new EventCtor('change', { bubbles: true }));
         return { status: 'assigned', count: input.files.length };
       }
       if (step === 'drop') {
         const target = this;
-        if (!(target instanceof Element) || !target.isConnected) {
+        if (!target || target.nodeType !== 1 || !target.isConnected) {
           return { status: 'not_connected', count: 0 };
         }
         for (let i = 0; i < value.length; i++) {
           const meta = value[i];
-          const file = new File(parts[i] ?? [], meta.name, meta.type ? { type: meta.type } : {});
+          const file = new FileCtor(
+            parts[i] ?? [],
+            meta.name,
+            meta.type ? { type: meta.type } : {},
+          );
           if (file.size !== meta.size) return { status: 'size_mismatch', count: 0 };
           transfer.items.add(file);
         }
@@ -2402,7 +2679,7 @@ export class BrowserCoreEngine {
           clientY: box.top + box.height / 2,
         };
         const makeDrag = (evType) =>
-          new DragEvent(evType, {
+          new DragEventCtor(evType, {
             bubbles: true,
             cancelable: true,
             composed: true,
@@ -2618,11 +2895,34 @@ export class BrowserCoreEngine {
         const hitEval = await this.transport
           .send<{ result?: { objectId?: string } }>(tabId, 'Runtime.evaluate', {
             expression: `((x, y) => {
-              let el = document.elementFromPoint(x, y);
-              while (el && el.shadowRoot) {
-                const inner = el.shadowRoot.elementFromPoint(x, y);
-                if (!inner || inner === el) break;
-                el = inner;
+              let doc = document;
+              let cx = x;
+              let cy = y;
+              let el = null;
+              for (let depth = 0; depth < 32; depth++) {
+                const cur = doc && doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
+                if (!cur || cur === el) break;
+                el = cur;
+                if (cur.shadowRoot && cur.shadowRoot.elementFromPoint) {
+                  doc = cur.shadowRoot;
+                  continue;
+                }
+                if (String(cur.tagName || '').toUpperCase() === 'IFRAME') {
+                  let childDoc = null;
+                  try {
+                    childDoc = cur.contentDocument;
+                  } catch {
+                    childDoc = null;
+                  }
+                  if (childDoc && childDoc.elementFromPoint) {
+                    const rect = cur.getBoundingClientRect();
+                    cx -= rect.left + (cur.clientLeft || 0);
+                    cy -= rect.top + (cur.clientTop || 0);
+                    doc = childDoc;
+                    continue;
+                  }
+                }
+                break;
               }
               return el || null;
             })(${Math.round(options.x)}, ${Math.round(options.y)})`,
@@ -2654,16 +2954,22 @@ export class BrowserCoreEngine {
         const resolveFileInputDecl = `function() {
           const selector = 'input[type="file" i]:enabled:not([webkitdirectory])';
           const isFileInput = (el) =>
-            el instanceof HTMLInputElement &&
-            String(el.type || '').toLowerCase() === 'file' &&
-            !el.disabled &&
-            !el.hasAttribute('webkitdirectory');
+            Boolean(
+              el &&
+                el.nodeType === 1 &&
+                String(el.tagName || '').toLowerCase() === 'input' &&
+                String(el.type || '').toLowerCase() === 'file' &&
+                !el.disabled &&
+                !(el.hasAttribute && el.hasAttribute('webkitdirectory')),
+            );
           if (isFileInput(this)) return { el: this, mode: 'direct' };
           const nested = this.querySelector && this.querySelector(selector);
           if (nested && isFileInput(nested)) return { el: nested, mode: 'associatedInput' };
-          const label = this.tagName === 'LABEL'
-            ? this
-            : (this.closest ? this.closest('label') : null);
+          const label =
+            (this.labels && this.labels[0]) ||
+            (this.tagName === 'LABEL'
+              ? this
+              : (this.closest ? this.closest('label') : null));
           if (label && isFileInput(label.control)) {
             return { el: label.control, mode: 'associatedInput' };
           }
@@ -2677,7 +2983,7 @@ export class BrowserCoreEngine {
             Boolean(this.hasAttribute && this.hasAttribute('tabindex'));
           if (!isInteractiveTrigger) return null;
           const stopTags = new Set([
-            'FORM', 'SECTION', 'MAIN', 'ARTICLE', 'NAV', 'HEADER', 'FOOTER', 'BODY', 'HTML',
+            'SECTION', 'MAIN', 'ARTICLE', 'NAV', 'HEADER', 'FOOTER', 'BODY', 'HTML',
           ]);
           let parent = this.parentElement;
           for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
@@ -2800,81 +3106,102 @@ export class BrowserCoreEngine {
           }
         } else {
           // File chooser fallback:
-          // intercept native file chooser dialog, click the button, and populate backendNodeId.
-          let targetPoint: Point;
+          // intercept native file chooser dialog, click the button when actionable, and populate backendNodeId.
+          // If no actionable click point exists or no chooser opens, still try the DragEvent drop-carrier fallback.
+          let targetPoint: Point | null = null;
           if (entry) {
             const resolved = await resolveActionablePoint(this.transport, tabId, entry);
-            if (!resolved.actionable || resolved.x === undefined || resolved.y === undefined) {
-              return {
-                kind: 'actionRefused',
-                action: 'upload',
-                tabId,
-                reason: 'not_file_input',
-                message: `Element ${targetDesc} is not an enabled <input type="file"> and cannot be clicked to open a file chooser.`,
-              };
+            if (resolved.actionable && resolved.x !== undefined && resolved.y !== undefined) {
+              targetPoint = { x: resolved.x, y: resolved.y };
             }
-            targetPoint = { x: resolved.x, y: resolved.y };
           } else {
             targetPoint = { x: options.x!, y: options.y! };
           }
 
-          let resolveChooser!: (
-            payload: { backendNodeId?: number; mode?: string } | null,
-          ) => void;
-          const chooserPromise = new Promise<{ backendNodeId?: number; mode?: string } | null>(
-            (resolve) => {
-              resolveChooser = resolve;
-            },
-          );
-          const timer = setTimeout(() => resolveChooser(null), 3000);
-          const unsubscribe = this.transport.onEvent((ev) => {
-            if (
-              ev.tabId === tabId &&
-              ev.method === 'Page.fileChooserOpened' &&
-              (ev.sessionId ?? undefined) === (entry?.sessionId ?? undefined)
-            ) {
+          let chooser: { backendNodeId?: number; mode?: string } | null = null;
+          let cleanupChooser: (() => Promise<void>) | undefined;
+
+          if (targetPoint !== null) {
+            let resolveChooser!: (
+              payload: { backendNodeId?: number; mode?: string } | null,
+            ) => void;
+            const chooserPromise = new Promise<{ backendNodeId?: number; mode?: string } | null>(
+              (resolve) => {
+                resolveChooser = resolve;
+              },
+            );
+            const timer = setTimeout(() => resolveChooser(null), 3000);
+            const unsubscribe = this.transport.onEvent((ev) => {
+              if (
+                ev.tabId === tabId &&
+                ev.method === 'Page.fileChooserOpened' &&
+                (ev.sessionId ?? undefined) === (entry?.sessionId ?? undefined)
+              ) {
+                clearTimeout(timer);
+                resolveChooser(
+                  (ev.params as { backendNodeId?: number; mode?: string } | undefined) ?? {},
+                );
+              }
+            });
+
+            cleanupChooser = async () => {
               clearTimeout(timer);
-              resolveChooser(
-                (ev.params as { backendNodeId?: number; mode?: string } | undefined) ?? {},
+              unsubscribe();
+              await this.transport
+                .send(
+                  tabId,
+                  'Page.setInterceptFileChooserDialog',
+                  { enabled: false },
+                  entry?.sessionId,
+                )
+                .catch(() => undefined);
+            };
+
+            try {
+              await this.transport.send(
+                tabId,
+                'Page.setInterceptFileChooserDialog',
+                { enabled: true },
+                entry?.sessionId,
               );
+              const from = this.lastPointerByTab.get(tabId) ?? {
+                x: Math.max(0, targetPoint.x - 120),
+                y: Math.max(0, targetPoint.y - 80),
+              };
+              const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
+                motionProfile: 'instant',
+                sessionId: entry?.sessionId,
+              });
+              this.lastPointerByTab.set(tabId, landed);
+
+              chooser = await chooserPromise;
+            } catch (err) {
+              await cleanupChooser();
+              throw err;
             }
-          });
+          }
 
           try {
-            await this.transport.send(
-              tabId,
-              'Page.setInterceptFileChooserDialog',
-              { enabled: true },
-              entry?.sessionId,
-            );
-            const from = this.lastPointerByTab.get(tabId) ?? {
-              x: Math.max(0, targetPoint.x - 120),
-              y: Math.max(0, targetPoint.y - 80),
-            };
-            const landed = await clickAtPoint(this.transport, tabId, targetPoint, from, {
-              motionProfile: 'instant',
-              sessionId: entry?.sessionId,
-            });
-            this.lastPointerByTab.set(tabId, landed);
-
-            const chooser = await chooserPromise;
             if (!chooser?.backendNodeId) {
               // Drag-and-drop fallback:
-              // create a detached <input type="file" multiple>, populate via CDP, and dispatch DragEvents.
+              // create a detached <input type="file" multiple> in the target's own realm,
+              // populate via CDP, and dispatch DragEvents.
               let dropped = false;
               let carrierObjectId: string | undefined;
               try {
                 const carrierEval = await this.transport
                   .send<{ result?: { objectId?: string } }>(
                     tabId,
-                    'Runtime.evaluate',
+                    'Runtime.callFunctionOn',
                     {
-                      expression: `(() => {
-                        const inp = document.createElement('input');
+                      objectId,
+                      functionDeclaration: `function() {
+                        const doc = (this && this.ownerDocument) || document;
+                        const inp = doc.createElement('input');
                         inp.type = 'file';
                         inp.multiple = true;
                         return inp;
-                      })()`,
+                      }`,
                       returnByValue: false,
                     },
                     entry?.sessionId,
@@ -2897,13 +3224,24 @@ export class BrowserCoreEngine {
                           objectId,
                           functionDeclaration: `function(carrier) {
                             const target = this;
-                            if (!(target instanceof Element) || !target.isConnected) {
+                            if (!target || target.nodeType !== 1 || !target.isConnected) {
                               return { status: 'not_connected', count: 0 };
                             }
-                            if (!(carrier instanceof HTMLInputElement) || !carrier.files || carrier.files.length === 0) {
+                            if (
+                              !carrier ||
+                              carrier.nodeType !== 1 ||
+                              String(carrier.tagName || '').toLowerCase() !== 'input' ||
+                              !carrier.files ||
+                              carrier.files.length === 0
+                            ) {
                               return { status: 'no_files', count: 0 };
                             }
-                            const transfer = new DataTransfer();
+                            const view =
+                              (target.ownerDocument && target.ownerDocument.defaultView) ||
+                              globalThis;
+                            const DataTransferCtor = view.DataTransfer || DataTransfer;
+                            const DragEventCtor = view.DragEvent || DragEvent;
+                            const transfer = new DataTransferCtor();
                             for (const file of carrier.files) transfer.items.add(file);
                             const box = target.getBoundingClientRect();
                             const point = {
@@ -2911,7 +3249,7 @@ export class BrowserCoreEngine {
                               clientY: box.top + box.height / 2,
                             };
                             const makeDrag = (evType) =>
-                              new DragEvent(evType, {
+                              new DragEventCtor(evType, {
                                 bubbles: true,
                                 cancelable: true,
                                 composed: true,
@@ -3018,16 +3356,9 @@ export class BrowserCoreEngine {
               }
             }
           } finally {
-            clearTimeout(timer);
-            unsubscribe();
-            await this.transport
-              .send(
-                tabId,
-                'Page.setInterceptFileChooserDialog',
-                { enabled: false },
-                entry?.sessionId,
-              )
-              .catch(() => undefined);
+            if (cleanupChooser) {
+              await cleanupChooser();
+            }
           }
         }
 
@@ -3285,36 +3616,58 @@ export class BrowserCoreEngine {
         if (!objectId) {
           return { ok: false, error: `Element "${options.ref}" is no longer connected.` };
         }
-        raw = await this.transport.send(
-          tabId,
-          'Runtime.callFunctionOn',
-          {
-            objectId,
-            functionDeclaration: `async function() {
-              ${serializerSnippet}
-              try {
-                const __fn = (${src}\n);
-                const __out = await (typeof __fn === 'function' ? __fn(this) : __fn);
-                return { ok: true, ...__safeSerialize(__out) };
-              } catch (err) {
-                return { ok: false, error: err && err.message ? String(err.message) : String(err) };
-              }
-            }`,
-            awaitPromise: true,
-            returnByValue: true,
-          },
-          refEntry.sessionId,
-        );
+        try {
+          raw = await this.transport.send(
+            tabId,
+            'Runtime.callFunctionOn',
+            {
+              objectId,
+              functionDeclaration: `async function() {
+                ${serializerSnippet}
+                let __timer;
+                try {
+                  const __fn = (${src}\n);
+                  const __run = (async () => await (typeof __fn === 'function' ? __fn(this) : __fn))();
+                  __run.catch(() => {});
+                  const __timeout = new Promise((_, __rej) => {
+                    __timer = setTimeout(() => __rej(new Error('Evaluation timed out after ${timeoutMs}ms')), ${timeoutMs});
+                  });
+                  const __out = await Promise.race([__run, __timeout]);
+                  return { ok: true, ...__safeSerialize(__out) };
+                } catch (err) {
+                  return { ok: false, error: err && err.message ? String(err.message) : String(err) };
+                } finally {
+                  clearTimeout(__timer);
+                }
+              }`,
+              awaitPromise: true,
+              returnByValue: true,
+            },
+            refEntry.sessionId,
+          );
+        } finally {
+          await this.transport
+            .send(tabId, 'Runtime.releaseObject', { objectId }, refEntry.sessionId)
+            .catch(() => {});
+        }
       } else {
         raw = await this.transport.send(tabId, 'Runtime.evaluate', {
           expression: `(async () => {
             ${serializerSnippet}
+            let __timer;
             try {
               const __fn = (${src}\n);
-              const __out = await (typeof __fn === 'function' ? __fn() : __fn);
+              const __run = (async () => await (typeof __fn === 'function' ? __fn() : __fn))();
+              __run.catch(() => {});
+              const __timeout = new Promise((_, __rej) => {
+                __timer = setTimeout(() => __rej(new Error('Evaluation timed out after ${timeoutMs}ms')), ${timeoutMs});
+              });
+              const __out = await Promise.race([__run, __timeout]);
               return { ok: true, ...__safeSerialize(__out) };
             } catch (err) {
               return { ok: false, error: err && err.message ? String(err.message) : String(err) };
+            } finally {
+              clearTimeout(__timer);
             }
           })()`,
           awaitPromise: true,

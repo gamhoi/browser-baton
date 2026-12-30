@@ -113,6 +113,9 @@ function createMcpHarness() {
             },
           } as never;
         }
+        if (fn.includes('elementsFromPoint')) {
+          return { result: { value: { hit: true, x: 60, y: 28 } } } as never;
+        }
         if (fn.includes('getBoundingClientRect') || fn.includes('checkVisibility')) {
           return {
             result: {
@@ -127,9 +130,6 @@ function createMcpHarness() {
               },
             },
           } as never;
-        }
-        if (fn.includes('elementsFromPoint')) {
-          return { result: { value: { obscured: false, x: 60, y: 28 } } } as never;
         }
         return { result: { value: { ok: true } } } as never;
       }
@@ -374,6 +374,61 @@ test('MCP server exposes 12 consolidated tools under 8000 schema chars with auto
     const callFn = harness.cdpCalls.filter((c) => c.method === 'Runtime.callFunctionOn').pop();
     assert.equal(callFn?.sessionId, 'sess-99');
     assert.ok(((evalRefRes.content as Array<{ text?: string }>)[0]?.text ?? '').includes('oopif'));
+
+    // scroll with changed: false prints (unchanged)
+    const origScroll = harness.engine.scroll.bind(harness.engine);
+    harness.engine.scroll = async () => ({
+      kind: 'finished',
+      action: 'scroll',
+      tabId: 1,
+      changed: false,
+    });
+    const scrollRes = await client.callTool({
+      name: 'browser_act',
+      arguments: { tabId: 1, steps: [{ op: 'scroll', direction: 'down' }], observe: 'none' },
+    });
+    harness.engine.scroll = origScroll;
+    const scrollText = ((scrollRes.content as Array<{ text?: string }>)[0]?.text) ?? '';
+    assert.ok(scrollText.includes('✓ scroll (unchanged)'));
+
+    // userActionRequired + reason + message print on kind: 'finished' click receipts
+    const origClick = harness.engine.click.bind(harness.engine);
+    harness.engine.click = async () => ({
+      kind: 'finished',
+      action: 'click',
+      tabId: 1,
+      changed: false,
+      userActionRequired: true,
+      reason: 'possible_native_dialog_blocking',
+      message: 'Check Chrome prompt',
+    });
+    const clickWarnRes = await client.callTool({
+      name: 'browser_act',
+      arguments: { tabId: 1, steps: [{ op: 'click', ref: 'e1' }], observe: 'none' },
+    });
+    harness.engine.click = origClick;
+    const clickWarnText = ((clickWarnRes.content as Array<{ text?: string }>)[0]?.text) ?? '';
+    assert.ok(clickWarnText.includes('[userActionRequired]'));
+    assert.ok(clickWarnText.includes('reason=possible_native_dialog_blocking'));
+    assert.ok(clickWarnText.includes('Check Chrome prompt'));
+
+    // domStable wait does not set quietMs equal to overall timeoutMs
+    let capturedWaitCondition: { kind?: string; quietMs?: number } | undefined;
+    let capturedWaitTimeout: number | undefined;
+    const origWaitFor = harness.engine.waitFor.bind(harness.engine);
+    harness.engine.waitFor = async (_tabId, cond, timeoutMs) => {
+      capturedWaitCondition = cond as { kind?: string; quietMs?: number };
+      capturedWaitTimeout = timeoutMs;
+      return { kind: 'finished', action: 'wait', tabId: 1 };
+    };
+    await client.callTool({
+      name: 'browser_act',
+      arguments: { tabId: 1, steps: [{ op: 'wait', waitFor: 'domStable', ms: 1500 }], observe: 'none' },
+    });
+    harness.engine.waitFor = origWaitFor;
+    assert.equal(capturedWaitCondition?.kind, 'domStable');
+    assert.equal(capturedWaitCondition?.quietMs, undefined);
+    assert.equal(capturedWaitTimeout, 1500);
 
     // userPaused rejects browser_eval
     harness.engine.clearUserPause(1);

@@ -25,7 +25,7 @@ export interface ClosedSelectProbe {
 }
 
 const CLOSED_SELECT_PROBE_FN = `function(requested) {
-  if (!(this instanceof HTMLSelectElement)) {
+  if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
     return { ok: false, error: 'target_not_native_select' };
   }
   const select = this;
@@ -126,7 +126,9 @@ const CLOSED_SELECT_PROBE_FN = `function(requested) {
     };
   }
 
-  const label = normalizeLabel(optionLabel(option));
+  const label = optionLabel(option)
+    .replace(/[\\t\\n\\f\\r ]+/g, ' ')
+    .replace(/^ | $/g, '');
   const target = folded(optionLabel(option));
   const sharedPrefix = options.some(
     (c) => c !== option && !c.hidden && folded(optionLabel(c)).startsWith(target)
@@ -338,7 +340,7 @@ export async function selectNativeOption(
         .catch(() => {});
     }
 
-    if (probe.keyboard && !multiCycle && (canUseDirectTypeahead || canUseSingleCycleKey || !isMac)) {
+    if (probe.keyboard && (canUseDirectTypeahead || (!multiCycle && (canUseSingleCycleKey || !isMac)))) {
       await transport.send(
         tabId,
         'DOM.focus',
@@ -382,18 +384,37 @@ export async function selectNativeOption(
           if (this.value === targetVal) {
             return { value: this.value, matched: true };
           }
-          const option = Array.from(this.options || []).find((o) => o.value === targetVal && !o.disabled);
+          const isOptDisabled = (o) => {
+            if (!o) return true;
+            if (o.disabled || (o.matches && o.matches(':disabled'))) return true;
+            const p = o.parentElement;
+            return Boolean(p && p.tagName && p.tagName.toLowerCase() === 'optgroup' && p.disabled);
+          };
+          const option = Array.from(this.options || []).find(
+            (o) => o.value === targetVal && !isOptDisabled(o) && !o.hidden,
+          );
           const optSetter =
             typeof HTMLOptionElement === 'function'
               ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')?.set
               : undefined;
           if (option && optSetter) {
+            if (this.multiple) {
+              for (const o of Array.from(this.options || [])) {
+                if (o !== option && o.selected) optSetter.call(o, false);
+              }
+            }
             optSetter.call(option, true);
           } else {
             this.value = targetVal;
           }
-          this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-          this.dispatchEvent(new Event('change', { bubbles: true }));
+          const dispatch =
+            typeof EventTarget === 'function' && EventTarget.prototype?.dispatchEvent
+              ? (ev) => EventTarget.prototype.dispatchEvent.call(this, ev)
+              : (ev) => this.dispatchEvent(ev);
+          dispatch(new Event('input', { bubbles: true, composed: true }));
+          if (this.isConnected) {
+            dispatch(new Event('change', { bubbles: true }));
+          }
           return { value: this.value, matched: this.value === targetVal };
         }`,
         returnByValue: true,

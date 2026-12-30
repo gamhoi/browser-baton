@@ -329,3 +329,60 @@ test('selectNativeOption probe checks optgroup disabled and fallback dispatches 
   assert.ok(fnCalls[1]?.includes('HTMLOptionElement.prototype'));
   assert.ok(fnCalls[1]?.includes('composed: true'));
 });
+
+test('selectNativeOption uses tagName check, allows direct typeahead despite cyclePresses > 1, and skips disabled optgroup in fallback', async () => {
+  const keyTexts: string[] = [];
+  const fnCalls: string[] = [];
+  let callCount = 0;
+
+  const transport: CdpTransport = {
+    isConnected: () => true,
+    onEvent: () => () => {},
+    async hostCall() {
+      return {};
+    },
+    async send(_tabId, method, params) {
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-1' } } as never;
+      if (method === 'DOM.focus') return {} as never;
+      if (method === 'Input.dispatchKeyEvent') {
+        if (params?.type === 'keyDown' && typeof params.text === 'string') {
+          keyTexts.push(params.text);
+        }
+        return {} as never;
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        callCount += 1;
+        const decl = String(params?.functionDeclaration ?? '');
+        fnCalls.push(decl);
+        if (callCount === 1) {
+          return {
+            result: {
+              value: {
+                ok: true,
+                keyboard: true,
+                sharedPrefix: false,
+                cycleKey: 'a',
+                cyclePresses: 3,
+                label: 'Apricot',
+                targetValue: 'APR',
+                selectedLabel: 'Apricot',
+                value: 'ALP',
+                focused: true,
+                open: false,
+              },
+            },
+          } as never;
+        }
+        return { result: { value: { value: 'APR', matched: true } } } as never;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  };
+
+  const receipt = await selectNativeOption(transport, 1, baseEntry, 'Apricot');
+  assert.equal(receipt.kind, 'finished');
+  assert.ok(fnCalls[0]?.includes("String(this.tagName || '').toLowerCase() !== 'select'"));
+  assert.equal(keyTexts.join(''), 'Apricot');
+  assert.ok(fnCalls[1]?.includes("p.tagName.toLowerCase() === 'optgroup' && p.disabled"));
+  assert.ok(fnCalls[1]?.includes('EventTarget.prototype.dispatchEvent'));
+});

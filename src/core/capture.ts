@@ -45,6 +45,33 @@ export async function captureScreenshot(
   const redact = options.redactPasswords ?? true;
   const waitMs = options.waitForImagesMs ?? 1200;
 
+  let refObjectId: string | null = null;
+  if (options.ref) {
+    refObjectId = await resolveElementObjectId(transport, tabId, options.ref);
+    if (refObjectId) {
+      await transport
+        .send(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId: refObjectId,
+            functionDeclaration: `function() {
+              if (this.isConnected) {
+                Element.prototype.scrollIntoView.call(this, {
+                  block: 'center',
+                  inline: 'nearest',
+                  behavior: 'instant'
+                });
+              }
+            }`,
+            returnByValue: true,
+          },
+          options.ref.sessionId,
+        )
+        .catch(() => {});
+    }
+  }
+
   if (waitMs > 0) {
     await transport
       .send(tabId, 'Runtime.evaluate', {
@@ -108,33 +135,105 @@ export async function captureScreenshot(
   let clip:
     | { x: number; y: number; width: number; height: number; scale: number }
     | undefined;
-  if (options.ref) {
-    const objectId = await resolveElementObjectId(transport, tabId, options.ref);
-    if (objectId) {
-      const rectRes = await transport
-        .send<{
-          result?: {
-            value?: { x: number; y: number; width: number; height: number } | null;
-          };
-        }>(tabId, 'Runtime.callFunctionOn', {
-          objectId,
+  if (options.ref && refObjectId) {
+    const rectRes = await transport
+      .send<{
+        result?: {
+          value?: {
+            left: number;
+            top: number;
+            scrollX: number;
+            scrollY: number;
+            inIframe: boolean;
+            width: number;
+            height: number;
+          } | null;
+        };
+      }>(
+        tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId: refObjectId,
           functionDeclaration: `function() {
             if (!this.isConnected) return null;
-            this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
             const r = this.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return null;
-            return { x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height };
+            return {
+              left: r.left,
+              top: r.top,
+              scrollX: window.scrollX || 0,
+              scrollY: window.scrollY || 0,
+              inIframe: window.top !== window,
+              width: r.width,
+              height: r.height,
+            };
           }`,
           returnByValue: true,
-        })
-        .catch(() => undefined);
-      const rect = rectRes?.result?.value;
-      if (rect) {
-        const longest = Math.max(rect.width, rect.height);
-        const scale =
-          maxDimension && longest > 0 ? Math.min(1, maxDimension / (longest * dpr)) : 1;
-        clip = { ...rect, scale };
+        },
+        options.ref.sessionId,
+      )
+      .catch(() => undefined);
+    const rawRect = rectRes?.result?.value;
+    let rect: { x: number; y: number; width: number; height: number } | undefined;
+    if (rawRect) {
+      if (rawRect.inIframe && options.ref.frameId) {
+        let translated = false;
+        const ownerRes = await transport
+          .send<{ backendNodeId?: number }>(tabId, 'DOM.getFrameOwner', {
+            frameId: options.ref.frameId,
+          })
+          .catch(() => undefined);
+        if (ownerRes?.backendNodeId) {
+          const quadRes = await transport
+            .send<{ quads?: number[][] }>(tabId, 'DOM.getContentQuads', {
+              backendNodeId: ownerRes.backendNodeId,
+            })
+            .catch(() => undefined);
+          const scrollRes = await transport
+            .send<{ result?: { value?: { x: number; y: number } } }>(
+              tabId,
+              'Runtime.evaluate',
+              {
+                expression: '({ x: window.scrollX || 0, y: window.scrollY || 0 })',
+                returnByValue: true,
+              },
+            )
+            .catch(() => undefined);
+          const ownerQuad = quadRes?.quads?.[0];
+          if (ownerQuad && ownerQuad.length >= 2) {
+            const sx = scrollRes?.result?.value?.x ?? 0;
+            const sy = scrollRes?.result?.value?.y ?? 0;
+            rect = {
+              x: sx + ownerQuad[0] + rawRect.left,
+              y: sy + ownerQuad[1] + rawRect.top,
+              width: rawRect.width,
+              height: rawRect.height,
+            };
+            translated = true;
+          }
+        }
+        if (!translated) {
+          rect = {
+            x: rawRect.left + rawRect.scrollX,
+            y: rawRect.top + rawRect.scrollY,
+            width: rawRect.width,
+            height: rawRect.height,
+          };
+        }
+      } else {
+        rect = {
+          x: rawRect.left + rawRect.scrollX,
+          y: rawRect.top + rawRect.scrollY,
+          width: rawRect.width,
+          height: rawRect.height,
+        };
       }
+    }
+    if (rect) {
+      const longest = Math.max(rect.width, rect.height);
+      const scale =
+        maxDimension && longest > 0 ? Math.min(1, maxDimension / (longest * dpr)) : 1;
+      clip = { ...rect, scale };
     }
   } else if (maxDimension && maxDimension > 0) {
     const metrics = await transport
@@ -173,14 +272,42 @@ export async function captureScreenshot(
       .send<{ result?: { value?: number } }>(tabId, 'Runtime.evaluate', {
         expression: `(() => {
           const masked = [];
-          for (const el of document.querySelectorAll('input')) {
-            const sec = getComputedStyle(el).getPropertyValue('-webkit-text-security');
-            if ((el.type === 'password' || (sec && sec !== 'none')) && el.value && el.value.length > 0) {
-              el.dataset.__batonPrevColor = el.style.color || '';
-              el.dataset.__batonPrevBg = el.style.backgroundColor || '';
-              el.style.color = '#111827';
-              el.style.backgroundColor = '#111827';
-              masked.push(el);
+          const queue = [document];
+          let seen = 0;
+          while (queue.length > 0 && seen < 20000) {
+            const root = queue.shift();
+            if (!root) continue;
+            const start = root === document ? document.documentElement || document : root;
+            if (!start) continue;
+            const walker = document.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+            let node = start.nodeType === 1 ? start : walker.nextNode();
+            while (node && seen < 20000) {
+              seen += 1;
+              if (node.shadowRoot) queue.push(node.shadowRoot);
+              const tag = String(node.tagName || '').toLowerCase();
+              const isPwdInput = tag === 'input' && String(node.type || '').toLowerCase() === 'password';
+              let sec = '';
+              try {
+                sec = getComputedStyle(node).getPropertyValue('-webkit-text-security');
+              } catch {}
+              const hasText = isPwdInput
+                ? Boolean(node.value && node.value.length > 0)
+                : Boolean(sec && sec !== 'none' && ((node.value && node.value.length > 0) || (node.textContent && node.textContent.trim().length > 0)));
+              if ((isPwdInput || (sec && sec !== 'none')) && hasText && node.style) {
+                masked.push({
+                  el: node,
+                  color: node.style.getPropertyValue('color'),
+                  colorPrio: node.style.getPropertyPriority('color'),
+                  bg: node.style.getPropertyValue('background-color'),
+                  bgPrio: node.style.getPropertyPriority('background-color'),
+                  sec: node.style.getPropertyValue('-webkit-text-security'),
+                  secPrio: node.style.getPropertyPriority('-webkit-text-security'),
+                });
+                node.style.setProperty('color', '#111827', 'important');
+                node.style.setProperty('background-color', '#111827', 'important');
+                node.style.setProperty('-webkit-text-security', 'disc', 'important');
+              }
+              node = walker.nextNode();
             }
           }
           window.__batonMaskedPasswords = masked;
@@ -224,11 +351,20 @@ export async function captureScreenshot(
         .send(tabId, 'Runtime.evaluate', {
           expression: `(() => {
             const list = window.__batonMaskedPasswords || [];
-            for (const el of list) {
-              el.style.color = el.dataset.__batonPrevColor || '';
-              el.style.backgroundColor = el.dataset.__batonPrevBg || '';
-              delete el.dataset.__batonPrevColor;
-              delete el.dataset.__batonPrevBg;
+            for (const item of list) {
+              const el = item && item.el ? item.el : item;
+              if (!el || !el.style) continue;
+              if (item && item.el) {
+                if (item.color) el.style.setProperty('color', item.color, item.colorPrio || '');
+                else el.style.removeProperty('color');
+                if (item.bg) el.style.setProperty('background-color', item.bg, item.bgPrio || '');
+                else el.style.removeProperty('background-color');
+                if (item.sec) el.style.setProperty('-webkit-text-security', item.sec, item.secPrio || '');
+                else el.style.removeProperty('-webkit-text-security');
+              } else {
+                el.style.color = '';
+                el.style.backgroundColor = '';
+              }
             }
             delete window.__batonMaskedPasswords;
           })()`,

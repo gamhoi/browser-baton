@@ -22,6 +22,7 @@ declare global {
 }
 
 (function initBatonOverlay() {
+  if (window.top !== window) return;
   if (window.__batonOverlay) return;
 
   const HOST_ID = '__baton_takeover_host__';
@@ -49,8 +50,26 @@ declare global {
   }
 
   let mounted: MountedUi | null = null;
+  let listenersInstalled = false;
+  let pointerGen = 0;
+  let cursorIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastToggleRepromoteAt = 0;
+  let modalObserver: MutationObserver | null = null;
+
+  function stopCursorAnimation(ui?: MountedUi): void {
+    pointerGen += 1;
+    if (cursorIdleTimer !== null) {
+      clearTimeout(cursorIdleTimer);
+      cursorIdleTimer = null;
+    }
+    if (ui) {
+      ui.cursor.dataset.shown = 'false';
+      ui.cursor.dataset.pressed = 'false';
+    }
+  }
 
   function applyModeToUi(ui: MountedUi, mode: OverlayMode, statusText?: string): void {
+    const prevMode = ui.mode;
     ui.mode = mode;
     ui.host.dataset.mode = mode;
     ui.border.dataset.mode = mode;
@@ -58,12 +77,14 @@ declare global {
     ui.shield.dataset.mode = mode;
 
     if (mode === 'user_control') {
+      stopCursorAnimation(ui);
+      ui.activeApprovalId = null;
+      ui.approvalCard.dataset.shown = 'false';
       ui.logoIcon.style.display = 'none';
       ui.dot.style.display = 'inline-block';
       ui.btnText.textContent = 'Give Control Back';
       ui.btnKbd.style.display = 'none';
       ui.btn.dataset.kind = 'resume';
-      ui.cursor.dataset.shown = 'false';
       ui.statusLabel.textContent = statusText || 'You are in control';
     } else if (mode === 'approval_required') {
       ui.logoIcon.style.display = 'none';
@@ -78,7 +99,11 @@ declare global {
       ui.btnText.textContent = 'Take Control';
       ui.btnKbd.style.display = 'inline-block';
       ui.btn.dataset.kind = 'take';
-      ui.statusLabel.textContent = statusText || 'Baton acting…';
+      if (statusText) {
+        ui.statusLabel.textContent = statusText;
+      } else if (prevMode !== 'agent_acting') {
+        ui.statusLabel.textContent = 'Baton acting…';
+      }
     } else {
       ui.logoIcon.style.display = 'inline-flex';
       ui.dot.style.display = 'none';
@@ -87,6 +112,18 @@ declare global {
       ui.btn.dataset.kind = 'take';
       ui.statusLabel.textContent =
         statusText || 'Baton controlling · click page to take over';
+    }
+  }
+
+  function syncHostParent(ui: MountedUi): void {
+    const modals = document.querySelectorAll('dialog:modal');
+    const targetParent =
+      modals.length > 0 ? modals[modals.length - 1] : document.documentElement;
+    if (targetParent && ui.host.parentElement !== targetParent) {
+      targetParent.appendChild(ui.host);
+      if (ui.host.style.display === 'block') {
+        setHostVisibility(ui, true, true);
+      }
     }
   }
 
@@ -344,6 +381,23 @@ declare global {
       .baton-btn[data-kind="resume"]:hover {
         background: #15803d;
       }
+      @media (prefers-reduced-motion: reduce) {
+        .baton-cursor,
+        .baton-border,
+        .baton-cursor-ring,
+        .baton-cursor-arrow {
+          transition: none !important;
+        }
+      }
+      @media print {
+        :host,
+        .baton-border,
+        .baton-pill,
+        .baton-cursor,
+        .baton-approval-card {
+          display: none !important;
+        }
+      }
     `;
 
     const shield = document.createElement('div');
@@ -481,71 +535,126 @@ declare global {
     };
     applyModeToUi(ui, 'agent_idle');
 
-    // Intercept user interactions in window capture phase
+    // Intercept user interactions in window capture phase (installed once)
     // so we never mount a full-screen pointer-events:auto shield that breaks CSS :hover.
-    const isIdleUserEvent = (e: Event): boolean =>
-      Boolean(
-        mounted &&
-          mounted.host.isConnected &&
-          mounted.host.style.display !== 'none' &&
-          mounted.mode === 'agent_idle' &&
-          e.isTrusted &&
-          !e.composedPath().includes(mounted.host),
+    if (!listenersInstalled) {
+      listenersInstalled = true;
+      const isIdleUserEvent = (e: Event): boolean =>
+        Boolean(
+          mounted &&
+            mounted.host.isConnected &&
+            mounted.host.style.display !== 'none' &&
+            mounted.mode === 'agent_idle' &&
+            e.isTrusted &&
+            !e.composedPath().includes(mounted.host),
+        );
+
+      const blockIdleEvent = (e: Event) => {
+        if (!isIdleUserEvent(e)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      };
+      for (const type of [
+        'wheel',
+        'touchmove',
+        'touchstart',
+        'touchend',
+        'pointerdown',
+        'pointerup',
+        'mousedown',
+        'mouseup',
+        'dblclick',
+        'auxclick',
+        'contextmenu',
+        'dragstart',
+        'drop',
+        'selectstart',
+        'keyup',
+        'keypress',
+        'beforeinput',
+        'paste',
+        'copy',
+        'cut',
+      ]) {
+        window.addEventListener(type, blockIdleEvent, { capture: true, passive: false });
+      }
+
+      // Only left-button clicks on an already-focused window hand control to user.
+      window.addEventListener(
+        'click',
+        (e) => {
+          if (!isIdleUserEvent(e)) return;
+          if ((e as MouseEvent).button !== 0) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          window.__batonOverlayEvent?.('takeControlPage');
+        },
+        true,
       );
 
-    const blockIdleScroll = (e: Event) => {
-      if (!isIdleUserEvent(e)) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    };
-    window.addEventListener('wheel', blockIdleScroll, { capture: true, passive: false });
-    window.addEventListener('touchmove', blockIdleScroll, { capture: true, passive: false });
+      // Physical Esc hotkey takes control cleanly; block other keys while idle.
+      window.addEventListener(
+        'keydown',
+        (e) => {
+          if (!mounted || !mounted.host.isConnected) return;
+          if (mounted.host.style.display === 'none') return;
+          if (!e.isTrusted) return;
+          if (
+            e.key === 'Escape' &&
+            (mounted.mode === 'agent_idle' || mounted.mode === 'approval_required')
+          ) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            applyModeToUi(mounted, 'user_control');
+            window.__batonOverlayEvent?.('takeControl');
+            return;
+          }
+          if (isIdleUserEvent(e)) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true,
+      );
 
-    // Absorb mouse-down without prematurely seizing control so bringing a
-    // background Chrome window to the foreground does not trigger takeover.
-    window.addEventListener(
-      'pointerdown',
-      (e) => {
-        if (!isIdleUserEvent(e)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-      },
-      true,
-    );
-
-    // Only left-button clicks on an already-focused window hand control to user.
-    window.addEventListener(
-      'click',
-      (e) => {
-        if (!isIdleUserEvent(e)) return;
-        if ((e as MouseEvent).button !== 0) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        window.__batonOverlayEvent?.('takeControlPage');
-      },
-      true,
-    );
-
-    // Physical Esc hotkey takes control cleanly when user is focused on the page.
-    window.addEventListener(
-      'keydown',
-      (e) => {
+      // Re-promote top-layer popover when page opens another popover or fullscreen changes.
+      document.addEventListener(
+        'toggle',
+        (e) => {
+          if (!mounted || !mounted.host.isConnected) return;
+          if (mounted.host.style.display !== 'block') return;
+          if (e.target === mounted.host) return;
+          const now = Date.now();
+          if (now - lastToggleRepromoteAt < 500) return;
+          lastToggleRepromoteAt = now;
+          setHostVisibility(mounted, true, true);
+        },
+        true,
+      );
+      document.addEventListener('fullscreenchange', () => {
         if (!mounted || !mounted.host.isConnected) return;
-        if (mounted.host.style.display === 'none') return;
-        if (!e.isTrusted || e.key !== 'Escape') return;
-        if (
-          mounted.mode !== 'agent_idle' &&
-          mounted.mode !== 'approval_required'
-        ) {
-          return;
+        if (mounted.host.style.display !== 'block') return;
+        setHostVisibility(mounted, true, true);
+      });
+    }
+
+    if (modalObserver) {
+      modalObserver.disconnect();
+    }
+    if (typeof MutationObserver === 'function') {
+      modalObserver = new MutationObserver(() => {
+        if (mounted && mounted.host.isConnected) {
+          syncHostParent(mounted);
         }
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        applyModeToUi(mounted, 'user_control');
-        window.__batonOverlayEvent?.('takeControl');
-      },
-      true,
-    );
+      });
+      modalObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['open'],
+      });
+    }
+    syncHostParent(ui);
 
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -586,6 +695,7 @@ declare global {
       hidePopover?: () => void;
     };
     if (!shown) {
+      stopCursorAnimation(ui);
       if (typeof popHost.hidePopover === 'function') {
         try {
           popHost.hidePopover();
@@ -596,10 +706,16 @@ declare global {
     }
     ui.host.style.display = 'block';
     if (typeof popHost.showPopover === 'function') {
-      try {
-        if (wasShown && repromote && typeof popHost.hidePopover === 'function') {
-          popHost.hidePopover();
+      if (wasShown && repromote && typeof popHost.hidePopover === 'function') {
+        const isOpen =
+          typeof ui.host.matches === 'function' ? ui.host.matches(':popover-open') : true;
+        if (isOpen) {
+          try {
+            popHost.hidePopover();
+          } catch {}
         }
+      }
+      try {
         popHost.showPopover();
       } catch {}
     }
@@ -626,12 +742,20 @@ declare global {
     },
     pointer(steps) {
       const ui = ensureMounted();
-      if (!ui) return;
+      if (!ui || ui.mode === 'user_control') return;
       setHostVisibility(ui, true);
       ui.cursor.dataset.shown = 'true';
+      if (cursorIdleTimer !== null) {
+        clearTimeout(cursorIdleTimer);
+        cursorIdleTimer = null;
+      }
+      const gen = pointerGen;
 
       pointerQueue = pointerQueue.then(async () => {
         for (const step of steps) {
+          if (gen !== pointerGen || ui.mode === 'user_control' || ui.host.style.display === 'none') {
+            return;
+          }
           ui.cursor.style.transform = `translate3d(${Math.round(step.x)}px, ${Math.round(step.y)}px, 0)`;
           if (step.kind === 'down') {
             ui.cursor.dataset.pressed = 'true';
@@ -639,6 +763,13 @@ declare global {
             ui.cursor.dataset.pressed = 'false';
           }
           await new Promise((r) => setTimeout(r, step.kind === 'move' ? 8 : 30));
+        }
+        if (gen === pointerGen) {
+          cursorIdleTimer = setTimeout(() => {
+            if (gen === pointerGen) {
+              ui.cursor.dataset.shown = 'false';
+            }
+          }, 1500);
         }
       });
     },

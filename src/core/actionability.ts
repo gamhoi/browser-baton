@@ -61,18 +61,22 @@ const VISIBILITY_CHECK_FN = `function(allowDisabled) {
   const view = this.ownerDocument && this.ownerDocument.defaultView;
   let cur = this;
   while (cur) {
-    if (cur instanceof Element) {
-      if (cur.hasAttribute('inert') || cur.hasAttribute('hidden')) {
+    if (cur && cur.nodeType === 1) {
+      const isInert = 'inert' in cur ? cur.inert === true : cur.hasAttribute('inert');
+      if (isInert || cur.hasAttribute('hidden')) {
         return { ok: false, reason: 'element_inert_or_hidden' };
       }
       const style = view && view.getComputedStyle ? view.getComputedStyle(cur) : null;
-      if (
-        style &&
-        (style.display === 'none' ||
-          style.visibility === 'hidden' ||
-          style.visibility === 'collapse')
-      ) {
-        return { ok: false, reason: 'element_hidden' };
+      if (style) {
+        if (style.display === 'none') {
+          return { ok: false, reason: 'element_hidden' };
+        }
+        if (
+          cur === this &&
+          (style.visibility === 'hidden' || style.visibility === 'collapse')
+        ) {
+          return { ok: false, reason: 'element_hidden' };
+        }
       }
       if (cur === this && !allowDisabled) {
         if (
@@ -87,12 +91,12 @@ const VISIBILITY_CHECK_FN = `function(allowDisabled) {
     cur =
       cur.assignedSlot ||
       cur.parentElement ||
-      (root && root instanceof ShadowRoot ? root.host : null);
+      (root && root.nodeType === 11 && root.host ? root.host : null);
   }
   return { ok: true };
 }`;
 
-const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
+const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly, allowLabelFallback) {
   const target = this;
   const ownerDoc = target && target.ownerDocument;
   if (!ownerDoc) return { hit: false };
@@ -243,90 +247,136 @@ const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
     }
   }
 
-  function isSameDestinationLinkOverlay(hit) {
-    if (!hit || hit === target) return false;
+  function isSameDestinationLinkOverlay(hit, px, py) {
+    if (!allowLabelFallback || !hit || hit === target || targetIsDisabled()) return false;
     try {
       if ((target.tagName || '').toUpperCase() !== 'A') return false;
-      if (target.getAttribute('aria-disabled') === 'true') return false;
-      const targetRawHref = target.getAttribute('href');
-      if (!targetRawHref) return false;
-      let hitAnchor = null;
+      const targetHref = String(target.href || '');
+      if (
+        !targetHref ||
+        !(targetHref.startsWith('https://') || targetHref.startsWith('http://'))
+      ) {
+        return false;
+      }
+      let cover = null;
       for (let node = hit, i = 0; node && i < 64; i++) {
         const tag = (node.tagName || '').toUpperCase();
-        if (tag === 'A') {
-          hitAnchor = node;
+        if (tag === 'A' && typeof node.hasAttribute === 'function' && node.hasAttribute('href')) {
+          cover = node;
           break;
         }
         if (isInteractiveControl(node)) return false;
         node = composedParent(node);
       }
-      if (!hitAnchor || hitAnchor === target) return false;
-      if (hitAnchor.getAttribute('aria-disabled') === 'true') return false;
-      const hitRawHref = hitAnchor.getAttribute('href');
-      if (!hitRawHref) return false;
-      const base = ownerDoc.baseURI || window.location.href;
-      const targetUrl = new URL(target.href || targetRawHref, base);
-      const hitUrl = new URL(hitAnchor.href || hitRawHref, base);
-      if (
-        (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') ||
-        (hitUrl.protocol !== 'http:' && hitUrl.protocol !== 'https:')
-      ) {
+      if (!cover || cover === target) return false;
+      const decorative =
+        (typeof cover.getAttribute === 'function' && cover.getAttribute('aria-hidden') === 'true') ||
+        (typeof cover.tabIndex === 'number' && cover.tabIndex < 0);
+      if (!decorative) return false;
+      if (String(cover.href || '') !== targetHref) return false;
+      if (String(cover.target || '') !== String(target.target || '')) return false;
+      if (cover.hasAttribute('download') !== target.hasAttribute('download')) return false;
+      if (String(cover.getAttribute('download') || '') !== String(target.getAttribute('download') || '')) {
         return false;
       }
-      if (targetUrl.href !== hitUrl.href) return false;
-      const targetDest = String(target.getAttribute('target') || '').trim().toLowerCase();
-      const hitDest = String(hitAnchor.getAttribute('target') || '').trim().toLowerCase();
-      if (targetDest !== hitDest) return false;
-      if (target.hasAttribute('download') !== hitAnchor.hasAttribute('download')) return false;
-      if (target.getAttribute('download') !== hitAnchor.getAttribute('download')) return false;
-      return true;
+      const root = typeof target.getRootNode === 'function' ? target.getRootNode() : ownerDoc;
+      if (!root || typeof root.elementsFromPoint !== 'function') return false;
+      const stack = Array.from(root.elementsFromPoint(px, py)).filter(
+        (el) => el && el.id !== '__baton_takeover_host__',
+      );
+      if (stack.length < 2) return false;
+      let sawHit = false;
+      const limit = Math.min(stack.length, 24);
+      for (let i = 0; i < limit; i++) {
+        const el = stack[i];
+        if (!sawHit) {
+          if (el === hit) sawHit = true;
+          continue;
+        }
+        if (reachesTarget(el)) return true;
+        if (
+          el === cover ||
+          (typeof cover.contains === 'function' && cover.contains(el)) ||
+          (el !== ownerDoc.body &&
+            el !== ownerDoc.documentElement &&
+            typeof el.contains === 'function' &&
+            el.contains(cover) &&
+            !el.contains(target))
+        ) {
+          continue;
+        }
+        return false;
+      }
+      return false;
     } catch {
       return false;
     }
   }
 
   function isCompositeRangeOverlay(hit, px, py) {
-    if (!hit || hit === target) return false;
+    if (!allowLabelFallback || !hit || targetIsDisabled()) return false;
     try {
-      if ((target.tagName || '').toUpperCase() !== 'INPUT') return false;
-      if (String(target.type || '').toLowerCase() !== 'range') return false;
-      if (targetIsDisabled()) return false;
-      const parent = composedParent(target);
-      if (!parent || parent === ownerDoc.body || parent === ownerDoc.documentElement) return false;
-      if (!inComposedSubtree(hit, parent)) return false;
+      if ((hit.tagName || '').toUpperCase() !== 'INPUT') return false;
+      if (String(hit.type || '').toLowerCase() !== 'range') return false;
+      if (hit.disabled || (typeof hit.matches === 'function' && hit.matches(':disabled'))) {
+        return false;
+      }
+      const container = hit.parentElement;
+      if (!container || container === ownerDoc.body || container === ownerDoc.documentElement) {
+        return false;
+      }
+      if (!container.contains(target)) return false;
       const root = typeof target.getRootNode === 'function' ? target.getRootNode() : ownerDoc;
       if (!root || typeof root.elementsFromPoint !== 'function') return false;
       const stack = Array.from(root.elementsFromPoint(px, py)).filter(
         (el) => el && el.id !== '__baton_takeover_host__',
       );
-      const targetIdx = stack.indexOf(target);
-      const hitIdx = stack.indexOf(hit);
-      if (targetIdx <= 0 || hitIdx < 0 || hitIdx >= targetIdx) return false;
-      for (let i = hitIdx; i < targetIdx; i++) {
+      if (stack.length < 2) return false;
+      let sawHit = false;
+      const limit = Math.min(stack.length, 16);
+      for (let i = 0; i < limit; i++) {
         const el = stack[i];
-        if (!inComposedSubtree(hit, el) || !inComposedSubtree(el, parent)) {
-          return false;
+        if (!sawHit) {
+          if (el === hit) sawHit = true;
+          continue;
         }
+        return reachesTarget(el);
       }
-      return true;
+      return false;
     } catch {
       return false;
     }
   }
 
+  const view = ownerDoc.defaultView || window;
+  let offsetX = 0;
+  let offsetY = 0;
+  try {
+    let curWin = view;
+    for (let d = 0; curWin && curWin.frameElement && d < 16; d++) {
+      const fe = curWin.frameElement;
+      const rect = fe.getBoundingClientRect();
+      offsetX += rect.left + (fe.clientLeft || 0);
+      offsetY += rect.top + (fe.clientTop || 0);
+      curWin = fe.ownerDocument && fe.ownerDocument.defaultView;
+    }
+  } catch {}
+
   let lastTop = null;
   if (!labelFallbackOnly) {
     for (const pt of points) {
-      if (pt.x < 0 || pt.y < 0 || pt.x > window.innerWidth || pt.y > window.innerHeight) {
+      const localX = pt.x - offsetX;
+      const localY = pt.y - offsetY;
+      if (localX < 0 || localY < 0 || localX > view.innerWidth || localY > view.innerHeight) {
         continue;
       }
-      const top = deepestHitAt(ownerDoc, pt.x, pt.y);
+      const top = deepestHitAt(ownerDoc, localX, localY);
       if (
         top &&
         (reachesTarget(top) ||
           isExactTargetLabel(top) ||
-          isSameDestinationLinkOverlay(top) ||
-          isCompositeRangeOverlay(top, pt.x, pt.y))
+          isSameDestinationLinkOverlay(top, localX, localY) ||
+          isCompositeRangeOverlay(top, localX, localY))
       ) {
         return { hit: true, x: Math.round(pt.x), y: Math.round(pt.y) };
       }
@@ -339,6 +389,7 @@ const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
       ? String(target.type || '').toLowerCase()
       : '';
   if (
+    allowLabelFallback &&
     (inputType === 'checkbox' || inputType === 'radio' || inputType === 'file') &&
     !targetIsDisabled()
   ) {
@@ -382,16 +433,18 @@ const HIT_TEST_PROBE_FN = `function(points, labelFallbackOnly) {
           for (const [fx, fy] of fractions) {
             const px = rect.left + rect.width * fx;
             const py = rect.top + rect.height * fy;
-            if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) {
+            if (px < 0 || py < 0 || px > view.innerWidth || py > view.innerHeight) {
               continue;
             }
             const candidate = deepestHitAt(ownerDoc, px, py);
             if (candidate && (reachesTarget(candidate) || isExactTargetLabel(candidate))) {
+              const topX = Math.round(px + offsetX);
+              const topY = Math.round(py + offsetY);
               return {
                 hit: true,
-                x: Math.round(px),
-                y: Math.round(py),
-                forwardedPoint: { x: Math.round(px), y: Math.round(py) },
+                x: topX,
+                y: topY,
+                forwardedPoint: { x: topX, y: topY },
               };
             }
           }
@@ -425,7 +478,7 @@ export async function resolveActionablePoint(
   transport: CdpTransport,
   tabId: number,
   entry: RefEntry,
-  options: { allowDisabled?: boolean } = {},
+  options: { allowDisabled?: boolean; allowLabelFallback?: boolean } = {},
 ): Promise<ActionablePointResult> {
   const objectId = await resolveElementObjectId(transport, tabId, entry);
   if (!objectId) {
@@ -541,7 +594,11 @@ export async function resolveActionablePoint(
       'Runtime.callFunctionOn',
       {
         objectId,
-        arguments: [{ value: candidates }, { value: labelFallbackOnly }],
+        arguments: [
+          { value: candidates },
+          { value: labelFallbackOnly },
+          { value: options.allowLabelFallback ?? true },
+        ],
         functionDeclaration: HIT_TEST_PROBE_FN,
         returnByValue: true,
       },
@@ -563,16 +620,23 @@ export async function resolveActionablePoint(
     return { actionable: false, objectId, reason: 'no_layout_box' };
   }
 
-  if (probe && !probe.hit && probe.obscuredBy) {
+  if (probe && !probe.hit) {
+    if (probe.obscuredBy) {
+      return {
+        actionable: false,
+        objectId,
+        reason: 'obscured',
+        obscuredBy: probe.obscuredBy,
+      };
+    }
     return {
       actionable: false,
       objectId,
-      reason: 'obscured',
-      obscuredBy: probe.obscuredBy,
+      reason: 'no_hit',
     };
   }
 
-  // Fallback to centroid if points were marginally outside viewport or probe unavailable
+  // Fallback to centroid only when the hit-test probe itself was unavailable
   const fallback = quadCentroid(quads[0]);
   return {
     actionable: true,
@@ -691,7 +755,7 @@ export async function detectBlankTargetClick(
           const base = doc.querySelector ? doc.querySelector('base[target]') : null;
           const baseTarget = base ? String(base.getAttribute('target') || '').toLowerCase() : '';
           for (let node = target, i = 0; node && i < 64; i++, node = parent(node)) {
-            if (!(node instanceof Element)) continue;
+            if (!node || node.nodeType !== 1) continue;
             const tag = (node.tagName || '').toUpperCase();
             if (tag === 'A' || tag === 'AREA') {
               if (node.hasAttribute('download')) return { opensNewTab: false };

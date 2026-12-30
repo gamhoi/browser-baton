@@ -6,7 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import type { CdpEventListener, CdpTransport } from '../src/core/cdp.js';
 import { BrowserCoreEngine } from '../src/core/engine.js';
-import { clickAtPoint, hoverAtPoint } from '../src/core/input.js';
+import { clickAtPoint, dragPointerPath, hoverAtPoint } from '../src/core/input.js';
+import { TabLifecycleTracker } from '../src/core/settlement.js';
 
 function createEngineMockTransport(opts: {
   urlAfterClick?: string;
@@ -169,7 +170,7 @@ function createEngineMockTransport(opts: {
             result: { value: { opensNewTab: Boolean(opts.blankTargetClick) } },
           } as never;
         }
-        if (fn.includes('HTMLInputElement')) {
+        if (fn.includes('isFileInput')) {
           const mode = opts.uploadProbeMode ?? 'direct';
           if (params?.returnByValue === false) {
             return { result: { objectId: 'obj-assoc-file' } } as never;
@@ -855,7 +856,10 @@ test('uploadFiles falls back to DragEvent drop-carrier when no file input or cho
   let releasedCarrier = false;
   let dispatchedDrop = false;
   base.transport.send = async (tabId, method, params, sessionId) => {
-    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes("createElement('input')")) {
+    if (
+      method === 'Runtime.callFunctionOn' &&
+      String(params?.functionDeclaration ?? '').includes("createElement('input')")
+    ) {
       return { result: { objectId: 'obj-carrier-1' } } as never;
     }
     if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('DataTransfer')) {
@@ -1165,7 +1169,10 @@ test('uploadFiles drop fallback refuses non-dropzones when wantsDrop returns ign
   const base = createEngineMockTransport({ uploadProbeMode: 'none' });
   const origSend = base.transport.send.bind(base.transport);
   base.transport.send = async (tabId, method, params, sessionId) => {
-    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes("createElement('input')")) {
+    if (
+      method === 'Runtime.callFunctionOn' &&
+      String(params?.functionDeclaration ?? '').includes("createElement('input')")
+    ) {
       return { result: { objectId: 'obj-carrier-ignored' } } as never;
     }
     if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('wantsDrop')) {
@@ -1438,7 +1445,8 @@ test('uploadFiles restricts upward sibling traversal to interactive triggers and
   });
   assert.equal(res.kind, 'finished');
   assert.ok(probeScript.includes('isInteractiveTrigger'));
-  assert.ok(probeScript.includes("'FORM'"));
+  assert.ok(!probeScript.includes("'FORM'"));
+  assert.ok(probeScript.includes('this.labels && this.labels[0]'));
   assert.ok(probeScript.includes("'SECTION'"));
   assert.ok(probeScript.includes("'MAIN'"));
 });
@@ -1450,14 +1458,20 @@ test('uploadFiles supports viewport (x, y) targeting for bare dropzones without 
   let usedElementFromPoint = false;
   base.transport.send = async (tabId, method, params, sessionId) => {
     const expr = String(params?.expression ?? '');
-    if (method === 'Runtime.evaluate' && expr.includes('document.elementFromPoint')) {
+    const fnDecl = String(params?.functionDeclaration ?? '');
+    if (
+      method === 'Runtime.evaluate' &&
+      expr.includes('elementFromPoint') &&
+      expr.includes('contentDocument') &&
+      expr.includes('shadowRoot')
+    ) {
       usedElementFromPoint = true;
       return { result: { objectId: 'obj-coord-dropzone' } } as never;
     }
-    if (method === 'Runtime.evaluate' && expr.includes("createElement('input')")) {
+    if (method === 'Runtime.callFunctionOn' && fnDecl.includes("createElement('input')")) {
       return { result: { objectId: 'obj-carrier-coord' } } as never;
     }
-    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('wantsDrop')) {
+    if (method === 'Runtime.callFunctionOn' && fnDecl.includes('wantsDrop')) {
       return { result: { value: { status: 'dropped', count: 1 } } } as never;
     }
     if (method === 'Runtime.releaseObject' && params?.objectId === 'obj-coord-dropzone') {
@@ -1753,13 +1767,14 @@ test('fill uses getComposedRanges for Shadow DOM contenteditable focus and falls
   assert.ok(clearFnDecl.includes('execCommand'));
 
   // Execute probeFnDecl against a fake Shadow DOM contenteditable node
-  const shadowRoot: Record<string, unknown> = {};
+  const shadowRoot: Record<string, unknown> = { nodeType: 11, activeElement: null };
   const editableNode: Record<string, unknown> = {
     nodeType: 1,
     tagName: 'DIV',
     isContentEditable: true,
     parentElement: null,
     textContent: 'old',
+    childNodes: [{ textContent: 'old' }],
     contains: (n: unknown) => n === editableNode,
     getRootNode: () => shadowRoot,
   };
@@ -1770,10 +1785,12 @@ test('fill uses getComposedRanges for Shadow DOM contenteditable focus and falls
   const doc = {
     activeElement: shadowRoot.host,
     getSelection: () => ({
+      rangeCount: 1,
       anchorNode: null,
+      focusNode: null,
       getComposedRanges: (opts: { shadowRoots: unknown[] }) => {
         passedRoots = opts.shadowRoots;
-        return [{ startContainer: editableNode }];
+        return [{ startContainer: editableNode, endContainer: editableNode }];
       },
     }),
   };
@@ -1785,18 +1802,26 @@ test('fill uses getComposedRanges for Shadow DOM contenteditable focus and falls
   assert.equal(passedRoots?.length, 1);
   assert.equal(passedRoots?.[0], shadowRoot);
 
-  // Execute clearFnDecl and verify execCommand('selectAll') fallback runs when composed range stays outside
+  // Also verify root.activeElement detects focus directly inside the shadow root
+  shadowRoot.activeElement = editableNode;
+  const probeDirect = probeFn.call(editableNode) as { focused: boolean };
+  assert.equal(probeDirect.focused, true);
+
+  // Execute clearFnDecl and verify setBaseAndExtent is called, with execCommand fallback when selection stays outside
   let execCmd: string | undefined;
   let focusedEl = false;
+  let baseAndExtentArgs: unknown[] | undefined;
   editableNode.focus = () => {
     focusedEl = true;
   };
   const clearDoc = {
-    createRange: () => ({ selectNodeContents: () => {} }),
     getSelection: () => ({
+      rangeCount: 1,
       anchorNode: null,
-      removeAllRanges: () => {},
-      addRange: () => {},
+      focusNode: null,
+      setBaseAndExtent: (...args: unknown[]) => {
+        baseAndExtentArgs = args;
+      },
       getComposedRanges: () => [],
     }),
     execCommand: (cmd: string) => {
@@ -1807,5 +1832,693 @@ test('fill uses getComposedRanges for Shadow DOM contenteditable focus and falls
   const clearFn = new Function(`return (${clearFnDecl})`)();
   clearFn.call(editableNode);
   assert.equal(focusedEl, true);
+  assert.deepEqual(baseAndExtentArgs, [editableNode, 0, editableNode, 1]);
   assert.equal(execCmd, 'selectAll');
+});
+
+test('dragPointerPath skips overlay.pointer when sessionId indicates an OOPIF child frame', async () => {
+  const base = createEngineMockTransport({});
+  await dragPointerPath(
+    base.transport,
+    1,
+    [
+      { x: 10, y: 10 },
+      { x: 80, y: 40 },
+    ],
+    { x: 0, y: 0 },
+    { motionProfile: 'instant', sessionId: 'child-oopif-session' },
+  );
+  assert.equal(base.hostCalls.filter((c) => c.method === 'overlay.pointer').length, 0);
+});
+
+test('press forwards entry.sessionId to pressKeyChord for OOPIF targets', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  const keySessions: Array<string | undefined> = [];
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Input.dispatchKeyEvent') {
+      keySessions.push(sessionId);
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  engine.refs.beginSnapshot(1, 0);
+  engine.refs.register(1, {
+    frameId: 'child-frame',
+    sessionId: 'oopif-sess-1',
+    backendNodeId: 99,
+    role: 'textbox',
+    name: 'Code',
+  });
+
+  const res = await engine.press(1, { ref: 'e1', key: 'Enter' });
+  assert.equal(res.kind, 'finished');
+  assert.ok(keySessions.length >= 2);
+  assert.ok(keySessions.every((s) => s === 'oopif-sess-1'));
+});
+
+test('TabLifecycleTracker tracks navigatedWithinDocument, ignores subframe loading, and rejects thrown readyState eval', async () => {
+  let emitEvent:
+    | ((ev: { tabId: number; method: string; params?: Record<string, unknown> }) => void)
+    | undefined;
+  let evalThrows = true;
+  const transport: CdpTransport = {
+    isConnected: () => true,
+    onEvent(listener) {
+      emitEvent = listener;
+      return () => {};
+    },
+    async hostCall() {
+      return {};
+    },
+    async send(_tabId, method, params) {
+      if (method === 'Runtime.evaluate' && params?.expression === 'document.readyState') {
+        if (evalThrows) throw new Error('Execution context was destroyed');
+        return { result: { value: 'complete' } } as never;
+      }
+      return {} as never;
+    },
+  };
+
+  const tracker = new TabLifecycleTracker(transport);
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.frameNavigated',
+    params: { frame: { id: 'main-frame', url: 'https://example.com/' } },
+  });
+  const navAfterMain = tracker.getNavSeq(5);
+  assert.equal(navAfterMain, 1);
+
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.frameStoppedLoading',
+    params: { frameId: 'sub-ad-frame' },
+  });
+  assert.equal(tracker.isLoading(5), true);
+
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.frameStoppedLoading',
+    params: { frameId: 'main-frame' },
+  });
+  assert.equal(tracker.isLoading(5), false);
+
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.frameStartedLoading',
+    params: { frameId: 'sub-ad-frame' },
+  });
+  assert.equal(tracker.isLoading(5), false);
+
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.navigatedWithinDocument',
+    params: { frameId: 'main-frame', url: 'https://example.com/#/step2' },
+  });
+  assert.equal(tracker.getNavSeq(5), 2);
+  assert.equal(tracker.isLoading(5), false);
+
+  const before = tracker.snapshotState(5);
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.frameStartedLoading',
+    params: { frameId: 'main-frame' },
+  });
+  setTimeout(() => {
+    emitEvent?.({
+      tabId: 5,
+      method: 'Page.frameStoppedLoading',
+      params: { frameId: 'main-frame' },
+    });
+  }, 20);
+  const bounded = await tracker.waitForSettlement(5, before, {
+    timeoutMs: 180,
+    minWaitMs: 10,
+  });
+  assert.equal(bounded.readiness, 'bounded');
+
+  evalThrows = false;
+  emitEvent?.({
+    tabId: 5,
+    method: 'Page.frameStartedLoading',
+    params: { frameId: 'main-frame' },
+  });
+  setTimeout(() => {
+    emitEvent?.({
+      tabId: 5,
+      method: 'Page.frameStoppedLoading',
+      params: { frameId: 'main-frame' },
+    });
+  }, 20);
+  const ready = await tracker.waitForSettlement(5, before, {
+    timeoutMs: 300,
+    minWaitMs: 10,
+  });
+  assert.equal(ready.readiness, 'ready');
+});
+
+test('runProgram trips nativeDialog and stops with documentChanged when remaining drag uses refs', async () => {
+  const base = createEngineMockTransport({ emitNavOnClick: true });
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const dragProg = await engine.runProgram(1, [
+    { kind: 'click', ref: 'e1' },
+    { kind: 'drag', fromRef: 'e1', toX: 200, toY: 200 },
+  ]);
+  assert.equal(dragProg.endedBy, 'documentChanged');
+
+  const dlgBase = createEngineMockTransport({});
+  const dlgEngine = new BrowserCoreEngine(dlgBase.transport);
+  await dlgEngine.observe(1);
+  dlgBase.emitCdpEvent(1, 'FedCm.dialogShown', {
+    dialogId: 'd1',
+    dialogType: 'fedcm',
+    title: 'Sign in with Account',
+  });
+  const dlgProg = await dlgEngine.runProgram(1, [
+    { kind: 'hover', ref: 'e1' },
+    { kind: 'click', ref: 'e1' },
+  ]);
+  assert.equal(dlgProg.endedBy, 'nativeDialog');
+});
+
+test('download intercepts Fetch.requestPaused attachment via takeResponseBodyAsStream and aborts duplicate browser save', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let emitEvent:
+    | ((ev: { tabId: number; method: string; params?: Record<string, unknown> }) => void)
+    | undefined;
+  const origOnEvent = base.transport.onEvent?.bind(base.transport);
+  base.transport.onEvent = (listener) => {
+    emitEvent = listener;
+    return origOnEvent ? origOnEvent(listener) : () => {};
+  };
+
+  let fetchEnabled = false;
+  let fetchDisabled = false;
+  let failedReq = false;
+  let ioClosed = false;
+  let readCount = 0;
+  const streamBytes = Buffer.from('post-export-csv-body');
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Fetch.enable') {
+      fetchEnabled = true;
+      return {} as never;
+    }
+    if (method === 'Fetch.disable') {
+      fetchDisabled = true;
+      return {} as never;
+    }
+    if (method === 'Fetch.takeResponseBodyAsStream') {
+      return { stream: 'stream-1' } as never;
+    }
+    if (method === 'IO.read') {
+      readCount += 1;
+      return {
+        data: streamBytes.toString('base64'),
+        base64Encoded: true,
+        eof: true,
+      } as never;
+    }
+    if (method === 'IO.close') {
+      ioClosed = true;
+      return {} as never;
+    }
+    if (method === 'Fetch.failRequest') {
+      assert.equal(params?.errorReason, 'Aborted');
+      failedReq = true;
+      return {} as never;
+    }
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('window.__batonDlResult || null')) {
+        return { result: { value: null } } as never;
+      }
+      if (expr.includes('Boolean(window.__batonDlFormSubmitted)')) {
+        return { result: { value: false } } as never;
+      }
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      setTimeout(() => {
+        emitEvent?.({
+          tabId: 1,
+          method: 'Fetch.requestPaused',
+          params: {
+            requestId: 'req-42',
+            request: { url: 'https://app.example.com/export' },
+            responseStatusCode: 200,
+            responseHeaders: [
+              { name: 'Content-Disposition', value: 'attachment; filename="report.csv"' },
+            ],
+          },
+        });
+      }, 10);
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.download(1, { ref: 'e1', timeoutMs: 2000 });
+
+  assert.equal(fetchEnabled, true);
+  assert.equal(fetchDisabled, true);
+  assert.equal(readCount, 1);
+  assert.equal(ioClosed, true);
+  assert.equal(failedReq, true);
+  assert.equal(res.receipt.kind, 'finished');
+  assert.equal(res.suggestedFilename, 'report.csv');
+  assert.equal(Buffer.from(res.base64 ?? '', 'base64').toString('utf8'), streamBytes.toString('utf8'));
+});
+
+test('download percent-decodes ;base64 data URLs cleanly', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let emitEvent:
+    | ((ev: { tabId: number; method: string; params?: Record<string, unknown> }) => void)
+    | undefined;
+  const origOnEvent = base.transport.onEvent?.bind(base.transport);
+  base.transport.onEvent = (listener) => {
+    emitEvent = listener;
+    return origOnEvent ? origOnEvent(listener) : () => {};
+  };
+
+  const raw = 'hello+world/=';
+  const b64 = Buffer.from(raw, 'utf8').toString('base64');
+  const encodedDataUrl = `data:text/plain;base64,${b64.replace(/\+/g, '%2B').replace(/\//g, '%2F').replace(/=/g, '%3D')}`;
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('window.__batonDlResult || null')) {
+        return { result: { value: null } } as never;
+      }
+      if (expr.includes('Boolean(window.__batonDlFormSubmitted)')) {
+        return { result: { value: false } } as never;
+      }
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      emitEvent?.({
+        tabId: 1,
+        method: 'Page.downloadWillBegin',
+        params: { url: encodedDataUrl, suggestedFilename: 'b64.txt' },
+      });
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.download(1, { ref: 'e1', timeoutMs: 1000 });
+  assert.equal(res.receipt.kind, 'finished');
+  assert.equal(Buffer.from(res.base64 ?? '', 'base64').toString('utf8'), raw);
+});
+
+test('read redacts password inputs in html and value modes and handles multi-select values', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let htmlExpr = '';
+  let readFnDecl = '';
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('cloneNode(true)')) {
+        htmlExpr = expr;
+        return { result: { value: '<input type="password" value="[redacted]">' } } as never;
+      }
+    }
+    if (method === 'Runtime.callFunctionOn') {
+      const fn = String(params?.functionDeclaration ?? '');
+      if (fn.includes('readKind')) {
+        readFnDecl = fn;
+        return { result: { value: '[redacted]' } } as never;
+      }
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const htmlRes = await engine.read(1, { kind: 'html' });
+  assert.equal(htmlRes.observedValue, '<input type="password" value="[redacted]">');
+  assert.ok(htmlExpr.includes("input[type=\"password\" i]"));
+
+  const valRes = await engine.read(1, { ref: 'e1', kind: 'value' });
+  assert.equal(valRes.observedValue, '[redacted]');
+  assert.ok(readFnDecl.includes("'-webkit-text-security'"));
+  assert.ok(readFnDecl.includes('selectedOptions'));
+  assert.ok(readFnDecl.includes("tag === 'input' && (type === 'checkbox' || type === 'radio')"));
+
+  const readFn = new Function(`return (${readFnDecl})`)();
+  const prevGcs = (globalThis as { getComputedStyle?: unknown }).getComputedStyle;
+  (globalThis as { getComputedStyle?: unknown }).getComputedStyle = () => ({
+    getPropertyValue: () => 'none',
+  });
+  try {
+    assert.equal(
+      readFn.call({ tagName: 'INPUT', type: 'password', value: 's3cr3t' }, 'value', ''),
+      '[redacted]',
+    );
+    assert.equal(
+      readFn.call(
+        {
+          tagName: 'SELECT',
+          multiple: true,
+          selectedOptions: [{ value: 'a' }, { value: 'b' }],
+        },
+        'value',
+        '',
+      ),
+      'a, b',
+    );
+  } finally {
+    (globalThis as { getComputedStyle?: unknown }).getComputedStyle = prevGcs;
+  }
+});
+
+test('check retries once and refuses with toggle_failed when state does not match requested checked', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let clicks = 0;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('checkableRoles')) {
+      return {
+        result: { value: { checkable: true, checked: false, disabled: false } },
+      } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      clicks += 1;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.check(1, { ref: 'e1', checked: true });
+  assert.equal(clicks, 2);
+  assert.equal(res.kind, 'actionRefused');
+  assert.equal(res.reason, 'toggle_failed');
+  assert.equal(res.observedValue, 'false');
+});
+
+test('runProgram updates initialOrigin after explicit cross-origin navigate', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let curUrl = 'https://app.example.com/start';
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Page.navigate') {
+      curUrl = String(params?.url ?? curUrl);
+      return {} as never;
+    }
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('signals')) {
+      return { result: { value: { url: curUrl, title: 'Next', signals: [] } } } as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  const res = await engine.runProgram(1, [
+    { kind: 'navigate', url: 'https://other.example.org/page' },
+    { kind: 'read', readKind: 'text' },
+  ]);
+  assert.equal(res.endedBy, 'completed');
+  assert.equal(res.completedSteps, 2);
+});
+
+test('check treats aria-checked=mixed as null so check(false) clicks instead of short-circuiting', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let probeFnDecl = '';
+  let clicks = 0;
+  let state: boolean | null = null;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fn = String(params?.functionDeclaration ?? '');
+    if (method === 'Runtime.callFunctionOn' && fn.includes('checkableRoles')) {
+      probeFnDecl = fn;
+      return {
+        result: { value: { checkable: true, checked: state, disabled: false } },
+      } as never;
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      clicks += 1;
+      state = false;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.check(1, { ref: 'e1', checked: false });
+  assert.equal(clicks, 1);
+  assert.equal(res.kind, 'finished');
+  assert.equal(res.changed, true);
+
+  const probeFn = new Function(`return (${probeFnDecl})`)();
+  const mixedOut = probeFn.call({
+    tagName: 'DIV',
+    hasAttribute: (k: string) => k === 'aria-checked',
+    getAttribute: (k: string) => (k === 'role' ? 'checkbox' : k === 'aria-checked' ? 'mixed' : null),
+    matches: () => false,
+  }) as { checked: boolean | null };
+  assert.equal(mixedOut.checked, null);
+});
+
+test('read(kind=attribute, attribute=value) redacts password inputs and download strips data URL fragment', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let readFnDecl = '';
+  let dlInstallExpr = '';
+  let emitEvent:
+    | ((ev: { tabId: number; method: string; params?: Record<string, unknown> }) => void)
+    | undefined;
+  const origOnEvent = base.transport.onEvent?.bind(base.transport);
+  base.transport.onEvent = (listener) => {
+    emitEvent = listener;
+    return origOnEvent ? origOnEvent(listener) : () => {};
+  };
+
+  const raw = 'frag-safe';
+  const dataWithFragment = `data:text/plain;base64,${Buffer.from(raw, 'utf8').toString('base64')}#ignored-fragment`;
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('readKind')) {
+      readFnDecl = String(params?.functionDeclaration ?? '');
+      return { result: { value: '[redacted]' } } as never;
+    }
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('const decodeDataUrl =')) {
+        dlInstallExpr = expr;
+        return {} as never;
+      }
+      if (expr.includes('window.__batonDlResult || null')) {
+        return { result: { value: null } } as never;
+      }
+      if (expr.includes('Boolean(window.__batonDlFormSubmitted)')) {
+        return { result: { value: false } } as never;
+      }
+    }
+    if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+      emitEvent?.({
+        tabId: 1,
+        method: 'Page.downloadWillBegin',
+        params: { url: dataWithFragment, suggestedFilename: 'frag.txt' },
+      });
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  await engine.read(1, { ref: 'e1', kind: 'attribute', attribute: 'value' });
+  const readFn = new Function(`return (${readFnDecl})`)();
+  const prevGcs = (globalThis as { getComputedStyle?: unknown }).getComputedStyle;
+  (globalThis as { getComputedStyle?: unknown }).getComputedStyle = () => ({
+    getPropertyValue: () => 'none',
+  });
+  try {
+    assert.equal(
+      readFn.call(
+        {
+          tagName: 'INPUT',
+          type: 'password',
+          getAttribute: () => 'secret-attr',
+        },
+        'attribute',
+        'value',
+      ),
+      '[redacted]',
+    );
+  } finally {
+    (globalThis as { getComputedStyle?: unknown }).getComputedStyle = prevGcs;
+  }
+
+  const dlRes = await engine.download(1, { ref: 'e1', timeoutMs: 1000 });
+  assert.equal(dlRes.receipt.kind, 'finished');
+  assert.equal(Buffer.from(dlRes.base64 ?? '', 'base64').toString('utf8'), raw);
+
+  // Verify the injected in-page decodeDataUrl keeps \s escapes intact and decodes "aGVsbG8=" -> "hello"
+  assert.ok(dlInstallExpr.includes('/;\\s*base64$/i'));
+  assert.ok(dlInstallExpr.includes('percentDecoded.replace(/\\s+/g,'));
+  const fnMatch = /const decodeDataUrl = (\([\s\S]*?\n\s*\});/.exec(dlInstallExpr);
+  assert.ok(fnMatch?.[1]);
+  const decodeDataUrl = new Function(`return ${fnMatch[1]}`)() as (url: string) => string | null;
+  const decodedB64 = decodeDataUrl('data:text/plain;base64,aGVsbG8=#frag');
+  assert.equal(decodedB64, 'aGVsbG8=');
+  assert.equal(Buffer.from(decodedB64 ?? '', 'base64').toString('utf8'), 'hello');
+});
+
+test('TabLifecycleTracker ignores OOPIF Page.frameNavigated and waitForRenderFence short-circuits hidden tabs', async () => {
+  let emitEvent:
+    | ((ev: { tabId: number; method: string; params?: Record<string, unknown>; sessionId?: string }) => void)
+    | undefined;
+  let renderFenceExpr = '';
+  const transport: CdpTransport = {
+    isConnected: () => true,
+    onEvent(listener) {
+      emitEvent = listener;
+      return () => {};
+    },
+    async hostCall() {
+      return {};
+    },
+    async send(_tabId, method, params) {
+      if (method === 'Runtime.evaluate') {
+        renderFenceExpr = String(params?.expression ?? '');
+        return { result: { value: true } } as never;
+      }
+      return {} as never;
+    },
+  };
+
+  const tracker = new TabLifecycleTracker(transport);
+  emitEvent?.({
+    tabId: 1,
+    method: 'Page.frameNavigated',
+    params: { frame: { id: 'main', url: 'https://example.com/' } },
+  });
+  emitEvent?.({
+    tabId: 1,
+    method: 'Page.frameStoppedLoading',
+    params: { frameId: 'main' },
+  });
+  assert.equal(tracker.getNavSeq(1), 1);
+
+  // OOPIF root navigation must NOT increment navSeq or set loading=true
+  emitEvent?.({
+    tabId: 1,
+    sessionId: 'oopif-session-1',
+    method: 'Page.frameNavigated',
+    params: { frame: { id: 'oopif-root', url: 'https://ads.example.net/' } },
+  });
+  assert.equal(tracker.getNavSeq(1), 1);
+  assert.equal(tracker.isLoading(1), false);
+
+  await tracker.waitForRenderFence(1, 300);
+  assert.ok(renderFenceExpr.includes("document.visibilityState === 'hidden' || typeof requestAnimationFrame !== 'function'"));
+});
+
+test('evalInPage times out unresolved Promise and releases ref objectId', async () => {
+  const base = createEngineMockTransport({});
+  const origSend = base.transport.send.bind(base.transport);
+  let releasedObjectId: string | undefined;
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration ?? '').includes('__safeSerialize')) {
+      const fn = new Function(`return (${String(params?.functionDeclaration ?? '')})`)();
+      const evaluated = await fn.call({ id: 'el-1' });
+      return { result: { value: evaluated } } as never;
+    }
+    if (method === 'Runtime.releaseObject') {
+      releasedObjectId = String(params?.objectId ?? '');
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.evalInPage(1, {
+    ref: 'e1',
+    expression: 'new Promise(() => {})',
+    timeoutMs: 80,
+  });
+  assert.equal(res.ok, false);
+  assert.ok((res.error ?? '').includes('timed out'));
+  assert.ok(releasedObjectId);
+});
+
+test('userPaused immediately resolves pending approvalWaiters with false', async () => {
+  const base = createEngineMockTransport({});
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+
+  const clickPromise = engine.click(1, {
+    ref: 'e1',
+    requireApproval: true,
+    approvalPrompt: 'Confirm action',
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  base.emitUserPaused(1);
+  const receipt = await clickPromise;
+  assert.equal(receipt.kind, 'approvalRequired');
+});
+
+test('uploadFiles ref mode still runs drop-carrier fallback when resolveActionablePoint fails', async () => {
+  const base = createEngineMockTransport({ uploadProbeMode: 'none' });
+  const origSend = base.transport.send.bind(base.transport);
+  let carrierCreatedViaCallFunctionOn = false;
+  let carrierFilesSet = false;
+  let dispatchedDrop = false;
+  let chooserIntercepted = false;
+  let mouseDispatched = false;
+
+  base.transport.send = async (tabId, method, params, sessionId) => {
+    const fnDecl = String(params?.functionDeclaration ?? '');
+    if (method === 'Page.setInterceptFileChooserDialog') {
+      chooserIntercepted = true;
+    }
+    if (method === 'Input.dispatchMouseEvent') {
+      mouseDispatched = true;
+    }
+    if (method === 'Runtime.callFunctionOn' && fnDecl.includes('elementsFromPoint')) {
+      return { result: { value: { hit: false } } } as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && fnDecl.includes("createElement('input')")) {
+      carrierCreatedViaCallFunctionOn = Boolean(params?.objectId);
+      assert.ok(fnDecl.includes('ownerDocument'));
+      return { result: { objectId: 'obj-carrier-iframe' } } as never;
+    }
+    if (method === 'DOM.setFileInputFiles' && params?.objectId === 'obj-carrier-iframe') {
+      carrierFilesSet = true;
+      return {} as never;
+    }
+    if (method === 'Runtime.callFunctionOn' && fnDecl.includes('wantsDrop')) {
+      assert.ok(fnDecl.includes('defaultView'));
+      dispatchedDrop = true;
+      return { result: { value: { status: 'dropped', count: 1 } } } as never;
+    }
+    if (method === 'Runtime.releaseObject' && params?.objectId === 'obj-carrier-iframe') {
+      return {} as never;
+    }
+    return origSend(tabId, method, params, sessionId);
+  };
+
+  const engine = new BrowserCoreEngine(base.transport);
+  await engine.observe(1);
+  const res = await engine.uploadFiles(1, {
+    ref: 'e1',
+    files: ['/tmp/iframe-drop.txt'],
+    observeAfter: false,
+  });
+
+  assert.equal(res.kind, 'finished');
+  assert.equal(chooserIntercepted, false);
+  assert.equal(mouseDispatched, false);
+  assert.equal(carrierCreatedViaCallFunctionOn, true);
+  assert.equal(carrierFilesSet, true);
+  assert.equal(dispatchedDrop, true);
 });

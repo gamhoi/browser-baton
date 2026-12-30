@@ -76,10 +76,19 @@ function formatReceiptLine(r: TypedReceipt): string {
     } else if (r.selected !== undefined) {
       bits.push(`selected=${r.selected}`);
     }
-    if (r.alreadyApplied) bits.push('(unchanged)');
+    if (r.alreadyApplied || (r.action === 'scroll' && r.changed === false)) {
+      bits.push('(unchanged)');
+    }
     if (r.openedNewTab) bits.push('[newTab]');
     if (r.transition === 'navigation') bits.push('[nav]');
     if (r.truncated) bits.push('[truncated]');
+    if (r.userActionRequired) bits.push('[userActionRequired]');
+    if (r.reason && (r.userActionRequired || r.reason === 'no_effect')) {
+      bits.push(`reason=${r.reason}`);
+    }
+    if (r.message && (r.userActionRequired || r.reason === 'no_effect')) {
+      bits.push(`| ${r.message}`);
+    }
     return bits.join(' ');
   }
   const extra: string[] = [];
@@ -222,7 +231,7 @@ function toProgramStep(s: FlatStepInput): ProgramStep {
       if (wf === 'delay') {
         condition = { kind: 'delay', durationMs: s.ms ?? 1000 };
       } else if (wf === 'domStable') {
-        condition = { kind: 'domStable', quietMs: s.ms };
+        condition = { kind: 'domStable' };
       } else if (wf === 'networkIdle') {
         condition = { kind: 'networkIdle' };
       } else if (wf === 'textPresent' || wf === 'textAbsent') {

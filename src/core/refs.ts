@@ -12,9 +12,10 @@ interface TabRefBucket {
 function makeNodeKey(entry: {
   sessionId?: string;
   frameId: string;
+  loaderId?: string;
   backendNodeId: number;
 }): string {
-  return `${entry.sessionId ?? ''}:${entry.frameId}:${entry.backendNodeId}`;
+  return `${entry.sessionId ?? ''}:${entry.frameId}:${entry.loaderId ?? ''}:${entry.backendNodeId}`;
 }
 
 export class RefRegistry {

@@ -43,6 +43,7 @@ export interface RefEntry {
   ref: ElementRef;
   tabId: number;
   frameId: string;
+  loaderId?: string;
   sessionId?: string;
   backendNodeId: number;
   role: string;
@@ -325,6 +326,7 @@ export type ProgramEndedBy =
   | 'signIn'
   | 'checkout'
   | 'botCheck'
+  | 'nativeDialog'
   | 'userPaused'
   | 'approvalRequired'
   | 'timedOut'

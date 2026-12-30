@@ -38,6 +38,7 @@ interface FrameTreeNode {
     url: string;
     name?: string;
     securityOrigin?: string;
+    loaderId?: string;
   };
   childFrames?: FrameTreeNode[];
 }
@@ -55,6 +56,7 @@ interface DOMSnapshotResult {
     layout?: {
       nodeIndex?: number[];
       bounds?: number[][];
+      styles?: number[][];
     };
   }>;
   strings?: string[];
@@ -134,13 +136,15 @@ const NOISE_ROLES = new Set([
   'WebArea',
 ]);
 
-function flattenFrameIds(node?: FrameTreeNode): string[] {
+function flattenFrames(node?: FrameTreeNode): Array<{ id: string; loaderId?: string }> {
   if (!node) return [];
-  const ids = node.frame?.id ? [node.frame.id] : [];
+  const frames: Array<{ id: string; loaderId?: string }> = node.frame?.id
+    ? [{ id: node.frame.id, loaderId: node.frame.loaderId }]
+    : [];
   for (const child of node.childFrames ?? []) {
-    ids.push(...flattenFrameIds(child));
+    frames.push(...flattenFrames(child));
   }
-  return ids;
+  return frames;
 }
 
 function getProp(node: AXNode, propName: string): unknown {
@@ -550,13 +554,17 @@ export async function observePageWithLines(
       .catch(() => undefined),
     transport
       .send<DOMSnapshotResult>(tabId, 'DOMSnapshot.captureSnapshot', {
-        computedStyles: [],
+        computedStyles: ['cursor'],
         includeDOMRects: true,
       })
       .catch(() => undefined),
   ]);
 
-  const frameIds = flattenFrameIds(frameTreeRes.frameTree);
+  const frames = flattenFrames(frameTreeRes.frameTree);
+  const frameIds = frames.map((f) => f.id);
+  const loaderIdByFrameId = new Map<string, string | undefined>(
+    frames.map((f) => [f.id, f.loaderId]),
+  );
   const mainFrameId = frameTreeRes.frameTree?.frame.id ?? 'main';
 
   // Build clickable/bounds/attributes lookup from DOMSnapshot first so hidden iframes can be skipped
@@ -588,6 +596,7 @@ export async function observePageWithLines(
       }
       const layoutIndices = doc.layout?.nodeIndex ?? [];
       const layoutBounds = doc.layout?.bounds ?? [];
+      const layoutStyles = doc.layout?.styles ?? [];
       for (let i = 0; i < layoutIndices.length; i++) {
         const nodeIdx = layoutIndices[i];
         const bId = backendIds[nodeIdx];
@@ -597,6 +606,13 @@ export async function observePageWithLines(
           if (!b || (b[2] > 0 && b[3] > 0)) {
             visibleLayoutBackendIds.add(bId);
           }
+          const styleRow = layoutStyles[i];
+          if (Array.isArray(styleRow) && styleRow.length > 0) {
+            const cursorStr = strings[styleRow[0]];
+            if (cursorStr === 'pointer') {
+              clickableBackendIds.add(bId);
+            }
+          }
         }
       }
     }
@@ -605,9 +621,11 @@ export async function observePageWithLines(
   // Fetch AX tree for main frame and visible child frames
   const axByFrame: Array<{
     frameId: string;
+    loaderId?: string;
     sessionId?: string;
     url?: string;
     nodes: AXNode[];
+    unavailable?: boolean;
   }> = [];
   if (frameIds.length <= 1) {
     const res = await transport.send<{ nodes?: AXNode[] }>(
@@ -615,10 +633,15 @@ export async function observePageWithLines(
       'Accessibility.getFullAXTree',
       {},
     );
-    axByFrame.push({ frameId: mainFrameId, nodes: res.nodes ?? [] });
+    axByFrame.push({
+      frameId: mainFrameId,
+      loaderId: loaderIdByFrameId.get(mainFrameId),
+      nodes: res.nodes ?? [],
+    });
   } else {
     const results = await Promise.all(
       frameIds.slice(0, 16).map(async (frameId) => {
+        const loaderId = loaderIdByFrameId.get(frameId);
         try {
           if (frameId !== mainFrameId && layoutBackendIds.size > 0) {
             const owner = await transport
@@ -628,7 +651,7 @@ export async function observePageWithLines(
               owner?.backendNodeId !== undefined &&
               !visibleLayoutBackendIds.has(owner.backendNodeId)
             ) {
-              return { frameId, nodes: [] };
+              return { frameId, loaderId, nodes: [] };
             }
           }
           const res = await transport.send<{ nodes?: AXNode[] }>(
@@ -636,9 +659,9 @@ export async function observePageWithLines(
             'Accessibility.getFullAXTree',
             { frameId },
           );
-          return { frameId, nodes: res.nodes ?? [] };
+          return { frameId, loaderId, nodes: res.nodes ?? [] };
         } catch {
-          return { frameId, nodes: [] };
+          return { frameId, loaderId, nodes: [], unavailable: frameId !== mainFrameId };
         }
       }),
     );
@@ -655,7 +678,9 @@ export async function observePageWithLines(
   if (oopifSessions.length > 0) {
     const oopifResults = await Promise.all(
       oopifSessions.slice(0, 8).map(async (s) => {
-        if (!s?.sessionId) return { frameId: '', sessionId: undefined, url: undefined, nodes: [] };
+        if (!s?.sessionId) {
+          return { frameId: '', sessionId: undefined, url: undefined, nodes: [], unavailable: false };
+        }
         try {
           const res = await transport.send<{ nodes?: AXNode[] }>(
             tabId,
@@ -668,19 +693,36 @@ export async function observePageWithLines(
             sessionId: s.sessionId,
             url: s.url,
             nodes: res.nodes ?? [],
+            unavailable: false,
           };
         } catch {
-          return { frameId: s.targetId || s.sessionId, sessionId: s.sessionId, url: s.url, nodes: [] };
+          return {
+            frameId: s.targetId || s.sessionId,
+            sessionId: s.sessionId,
+            url: s.url,
+            nodes: [],
+            unavailable: true,
+          };
         }
       }),
     );
-    axByFrame.push(...oopifResults.filter((r) => r.nodes.length > 0));
+    axByFrame.push(...oopifResults.filter((r) => r.nodes.length > 0 || r.unavailable));
   }
 
   const allLines: string[] = [];
   let scopeFound = false;
 
-  for (const { frameId, sessionId, url: oopifUrl, nodes } of axByFrame) {
+  for (const { frameId, loaderId, sessionId, url: oopifUrl, nodes, unavailable } of axByFrame) {
+    if (unavailable) {
+      if (allLines.length < internalCap) {
+        allLines.push(
+          sessionId
+            ? `[oopif sessionId=${sessionId} unavailable]`
+            : `[iframe frameId=${frameId} unavailable]`,
+        );
+      }
+      continue;
+    }
     if (nodes.length === 0) continue;
     const frameHeader =
       sessionId
@@ -748,6 +790,7 @@ export async function observePageWithLines(
         if (bId !== undefined && (isInteractive || isSemantic)) {
           const ref = refs.register(tabId, {
             frameId,
+            loaderId,
             sessionId,
             backendNodeId: bId,
             role,
@@ -761,7 +804,7 @@ export async function observePageWithLines(
 
         if (emitAllowed) {
           const attrs = formatAttrString(node, isClickable);
-          if (isInteractive && name.length === 0 && bId !== undefined) {
+          if (!sessionId && isInteractive && name.length === 0 && bId !== undefined) {
             const fb = fallbackLabelByBackendId.get(bId);
             if (fb) attrs.push(`labelHint=${JSON.stringify(truncateText(fb, 60))}`);
           }

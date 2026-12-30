@@ -279,7 +279,7 @@ test('HIT_TEST_PROBE_FN forwards 0x0 file input to its label hit point', async (
   const prevWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window?: unknown }).window = fakeWindow;
   try {
-    const res = hitFn.call(fileInput, [], true) as {
+    const res = hitFn.call(fileInput, [], true, true) as {
       hit: boolean;
       x?: number;
       y?: number;
@@ -289,32 +289,62 @@ test('HIT_TEST_PROBE_FN forwards 0x0 file input to its label hit point', async (
     assert.equal(res.x, 100);
     assert.equal(res.y, 75);
     assert.deepEqual(res.forwardedPoint, { x: 100, y: 75 });
+
+    const noForward = hitFn.call(fileInput, [], true, false) as { hit: boolean };
+    assert.equal(noForward.hit, false);
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }
 });
 
-test('HIT_TEST_PROBE_FN allows same-destination link overlay and rejects mismatched or blocked links', async () => {
+test('HIT_TEST_PROBE_FN allows decorative same-destination link overlay and rejects unsafe cases', async () => {
   const hitFn = await captureHitTestFn([[10, 10, 110, 10, 110, 40, 10, 40]]);
   const fakeWindow = { innerWidth: 1000, innerHeight: 800, location: { href: 'https://example.com/list' } };
   const body = makeFakeElement('body');
-  const makeLinkDoc = (overlayAttrs: Record<string, string | boolean>, intermediateBtn = false) => {
-    const targetLink = makeFakeElement('a', { href: '/item/42', target: '_blank' }, { href: 'https://example.com/item/42' });
-    const overlayLink = makeFakeElement('a', overlayAttrs, { href: new URL(String(overlayAttrs.href ?? ''), 'https://example.com/list').href });
-    const innerSpan = makeFakeElement('span', {}, { parentElement: intermediateBtn ? null : overlayLink });
-    if (intermediateBtn) {
-      const innerBtn = makeFakeElement('button', {}, { parentElement: overlayLink });
+  const html = makeFakeElement('html');
+  const makeLinkDoc = (
+    overlayAttrs: Record<string, string | boolean>,
+    opts: { intermediateBtn?: boolean; nonDecorative?: boolean; foreignBetween?: boolean } = {},
+  ) => {
+    const targetLink = makeFakeElement(
+      'a',
+      { href: '/item/42', target: '_blank' },
+      { href: 'https://example.com/item/42', target: '_blank', contains: (n: unknown) => n === targetLink },
+    );
+    const attrs = opts.nonDecorative
+      ? overlayAttrs
+      : { 'aria-hidden': 'true', ...overlayAttrs };
+    const innerSpan = makeFakeElement('span', {}, { contains: (n: unknown) => n === innerSpan });
+    const overlayLink = makeFakeElement(
+      'a',
+      attrs,
+      {
+        href: new URL(String(attrs.href ?? ''), 'https://example.com/list').href,
+        target: String(attrs.target ?? ''),
+        tabIndex: opts.nonDecorative ? 0 : -1,
+        contains: (n: unknown) => n === overlayLink || n === innerSpan,
+      },
+    );
+    if (opts.intermediateBtn) {
+      const innerBtn = makeFakeElement('button', {}, { parentElement: overlayLink, contains: (n: unknown) => n === innerBtn });
       innerSpan.parentElement = innerBtn;
+    } else {
+      innerSpan.parentElement = overlayLink;
     }
+    const foreignModal = makeFakeElement('div', {}, { contains: (n: unknown) => n === foreignModal });
+    const stack = opts.foreignBetween
+      ? [innerSpan, overlayLink, foreignModal, targetLink]
+      : [innerSpan, overlayLink, targetLink];
     const doc = {
       body,
-      documentElement: makeFakeElement('html'),
+      documentElement: html,
       baseURI: 'https://example.com/list',
-      elementsFromPoint: () => [innerSpan, overlayLink, targetLink],
+      elementsFromPoint: () => stack,
     };
-    targetLink.ownerDocument = doc;
-    overlayLink.ownerDocument = doc;
-    innerSpan.ownerDocument = doc;
+    for (const el of [targetLink, overlayLink, innerSpan, foreignModal]) {
+      el.ownerDocument = doc;
+      el.getRootNode = () => doc;
+    }
     return { targetLink, doc };
   };
 
@@ -322,57 +352,221 @@ test('HIT_TEST_PROBE_FN allows same-destination link overlay and rejects mismatc
   (globalThis as { window?: unknown }).window = fakeWindow;
   try {
     const ok = makeLinkDoc({ href: '/item/42', target: '_blank' });
-    assert.equal((hitFn.call(ok.targetLink, [{ x: 50, y: 20 }], false) as { hit: boolean }).hit, true);
+    assert.equal((hitFn.call(ok.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, true);
+    assert.equal((hitFn.call(ok.targetLink, [{ x: 50, y: 20 }], false, false) as { hit: boolean }).hit, false);
+
+    const nonDec = makeLinkDoc({ href: '/item/42', target: '_blank' }, { nonDecorative: true });
+    assert.equal((hitFn.call(nonDec.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, false);
+
+    const foreign = makeLinkDoc({ href: '/item/42', target: '_blank' }, { foreignBetween: true });
+    assert.equal((hitFn.call(foreign.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, false);
 
     const diffHref = makeLinkDoc({ href: '/item/99', target: '_blank' });
-    assert.equal((hitFn.call(diffHref.targetLink, [{ x: 50, y: 20 }], false) as { hit: boolean }).hit, false);
+    assert.equal((hitFn.call(diffHref.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, false);
 
     const diffTarget = makeLinkDoc({ href: '/item/42', target: '_self' });
-    assert.equal((hitFn.call(diffTarget.targetLink, [{ x: 50, y: 20 }], false) as { hit: boolean }).hit, false);
+    assert.equal((hitFn.call(diffTarget.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, false);
 
     const diffDownload = makeLinkDoc({ href: '/item/42', target: '_blank', download: 'a.pdf' });
-    assert.equal((hitFn.call(diffDownload.targetLink, [{ x: 50, y: 20 }], false) as { hit: boolean }).hit, false);
+    assert.equal((hitFn.call(diffDownload.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, false);
 
-    const blockedBtn = makeLinkDoc({ href: '/item/42', target: '_blank' }, true);
-    assert.equal((hitFn.call(blockedBtn.targetLink, [{ x: 50, y: 20 }], false) as { hit: boolean }).hit, false);
+    const blockedBtn = makeLinkDoc({ href: '/item/42', target: '_blank' }, { intermediateBtn: true });
+    assert.equal((hitFn.call(blockedBtn.targetLink, [{ x: 50, y: 20 }], false, true) as { hit: boolean }).hit, false);
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }
 });
 
-test('HIT_TEST_PROBE_FN allows composite range overlay in shared container and rejects unsafe cases', async () => {
+test('HIT_TEST_PROBE_FN allows sibling target beneath enabled composite range overlay and rejects unsafe cases', async () => {
   const hitFn = await captureHitTestFn([[10, 10, 210, 10, 210, 30, 10, 30]]);
   const fakeWindow = { innerWidth: 1000, innerHeight: 800, location: { href: 'https://example.com/' } };
   const body = makeFakeElement('body');
   const html = makeFakeElement('html');
 
-  const runCase = (opts: { parentIsBody?: boolean; disabled?: boolean; foreignBetween?: boolean }) => {
-    const container = opts.parentIsBody ? body : makeFakeElement('div', {}, { parentElement: body });
-    const range = makeFakeElement('input', {}, { type: 'range', disabled: Boolean(opts.disabled), parentElement: container });
-    const thumb = makeFakeElement('div', {}, { parentElement: container });
-    const thumbLabel = makeFakeElement('span', {}, { parentElement: thumb });
+  const runCase = (opts: {
+    parentIsBody?: boolean;
+    disabled?: boolean;
+    foreignBetween?: boolean;
+    allowLabelFallback?: boolean;
+  }) => {
+    const targetBtn = makeFakeElement('button', {}, {});
+    const container = opts.parentIsBody
+      ? body
+      : makeFakeElement('div', {}, { parentElement: body, contains: (n: unknown) => n === targetBtn });
+    if (opts.parentIsBody) {
+      container.contains = (n: unknown) => n === targetBtn;
+    }
+    targetBtn.parentElement = container;
+    const range = makeFakeElement(
+      'input',
+      {},
+      { type: 'range', disabled: Boolean(opts.disabled), parentElement: container },
+    );
     const foreign = makeFakeElement('div', {}, { parentElement: body });
-    const stack = opts.foreignBetween ? [thumbLabel, thumb, foreign, range] : [thumbLabel, thumb, range];
+    const stack = opts.foreignBetween ? [range, foreign, targetBtn] : [range, targetBtn];
     const doc = {
       body,
       documentElement: html,
       baseURI: 'https://example.com/',
       elementsFromPoint: () => stack,
     };
-    for (const el of [container, range, thumb, thumbLabel, foreign]) {
+    for (const el of [container, range, targetBtn, foreign]) {
       el.ownerDocument = doc;
       el.getRootNode = () => doc;
     }
-    return hitFn.call(range, [{ x: 100, y: 20 }], false) as { hit: boolean };
+    return hitFn.call(targetBtn, [{ x: 100, y: 20 }], false, opts.allowLabelFallback ?? true) as {
+      hit: boolean;
+    };
   };
 
   const prevWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window?: unknown }).window = fakeWindow;
   try {
     assert.equal(runCase({}).hit, true);
+    assert.equal(runCase({ allowLabelFallback: false }).hit, false);
     assert.equal(runCase({ disabled: true }).hit, false);
     assert.equal(runCase({ parentIsBody: true }).hit, false);
     assert.equal(runCase({ foreignBetween: true }).hit, false);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('resolveActionablePoint returns no_hit instead of centroid fallback when probe misses without obscuredBy', async () => {
+  let callIdx = 0;
+  const transport: CdpTransport = {
+    isConnected: () => true,
+    onEvent: () => () => {},
+    async hostCall() {
+      return {};
+    },
+    async send(_tabId, method) {
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-77' } } as never;
+      if (method === 'DOM.scrollIntoViewIfNeeded') return {} as never;
+      if (method === 'DOM.getContentQuads') {
+        return { quads: [[10, 20, 110, 20, 110, 60, 10, 60]] } as never;
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        callIdx += 1;
+        if (callIdx === 1) return { result: { value: { ok: true } } } as never;
+        return { result: { value: { hit: false } } } as never;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  };
+
+  const res = await resolveActionablePoint(transport, 7, entry);
+  assert.equal(res.actionable, false);
+  assert.equal(res.reason, 'no_hit');
+});
+
+test('VISIBILITY_CHECK_FN allows visibility:visible child inside visibility:hidden ancestor and checks .inert', async () => {
+  let visFnDecl = '';
+  const transport: CdpTransport = {
+    isConnected: () => true,
+    onEvent: () => () => {},
+    async hostCall() {
+      return {};
+    },
+    async send(_tabId, method, params) {
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-77' } } as never;
+      if (method === 'DOM.scrollIntoViewIfNeeded') return {} as never;
+      if (method === 'DOM.getContentQuads') {
+        return { quads: [[10, 20, 110, 20, 110, 60, 10, 60]] } as never;
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        if (!visFnDecl) {
+          visFnDecl = String(params?.functionDeclaration ?? '');
+          return { result: { value: { ok: true } } } as never;
+        }
+        return { result: { value: { hit: true, x: 50, y: 40 } } } as never;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  };
+
+  await resolveActionablePoint(transport, 7, entry);
+  const visFn = new Function(`return (${visFnDecl})`)() as (allowDisabled: boolean) => {
+    ok: boolean;
+    reason?: string;
+  };
+  class FakeElement {
+    nodeType = 1;
+    isConnected = true;
+    inert = false;
+    parentElement: FakeElement | null = null;
+    ownerDocument: unknown = null;
+    assignedSlot = null;
+    constructor(public vis: string, public disp = 'block') {}
+    hasAttribute() {
+      return false;
+    }
+    getAttribute() {
+      return null;
+    }
+    matches() {
+      return false;
+    }
+    getRootNode() {
+      return null;
+    }
+  }
+  const prevElement = (globalThis as { Element?: unknown }).Element;
+  (globalThis as { Element?: unknown }).Element = FakeElement;
+  try {
+    const parent = new FakeElement('hidden', 'block');
+    const child = new FakeElement('visible', 'block');
+    child.parentElement = parent;
+    const doc = {
+      defaultView: {
+        getComputedStyle: (el: FakeElement) => ({ display: el.disp, visibility: el.vis }),
+      },
+    };
+    parent.ownerDocument = doc;
+    child.ownerDocument = doc;
+
+    assert.equal(visFn.call(child, false).ok, true);
+    parent.inert = true;
+    assert.deepEqual(visFn.call(child, false), { ok: false, reason: 'element_inert_or_hidden' });
+  } finally {
+    (globalThis as { Element?: unknown }).Element = prevElement;
+  }
+});
+
+test('HIT_TEST_PROBE_FN translates top-level coordinates to same-origin iframe-local coordinates and returns top-level coordinates', async () => {
+  const hitFn = await captureHitTestFn([[120, 230, 320, 230, 320, 290, 120, 290]]);
+  const topWindow = { innerWidth: 1200, innerHeight: 900, frameElement: null };
+  const frameEl = makeFakeElement('iframe', {}, {
+    clientLeft: 2,
+    clientTop: 3,
+    getBoundingClientRect: () => ({ left: 100, top: 200, width: 400, height: 300 }),
+    ownerDocument: { defaultView: topWindow },
+  });
+  const iframeWindow = { innerWidth: 396, innerHeight: 294, frameElement: frameEl };
+  const recordedPoints: Array<{ x: number; y: number }> = [];
+  const target = makeFakeElement('div', { role: 'button' }, {});
+  const iframeDoc = {
+    body: makeFakeElement('body'),
+    documentElement: makeFakeElement('html'),
+    defaultView: iframeWindow,
+    elementsFromPoint: (x: number, y: number) => {
+      recordedPoints.push({ x, y });
+      return x === 118 && y === 57 ? [target] : [];
+    },
+  };
+  target.ownerDocument = iframeDoc;
+  target.getRootNode = () => iframeDoc;
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = topWindow;
+  try {
+    const res = hitFn.call(target, [{ x: 220, y: 260 }], false, true) as {
+      hit: boolean;
+      x?: number;
+      y?: number;
+    };
+    assert.deepEqual(recordedPoints, [{ x: 118, y: 57 }]);
+    assert.deepEqual(res, { hit: true, x: 220, y: 260 });
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }
